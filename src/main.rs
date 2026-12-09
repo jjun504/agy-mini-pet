@@ -7,8 +7,9 @@ mod state;
 mod win32_ui;
 
 use config::load_config;
+use pet::discover_pets;
 use serde_json::{json, Value};
-use sidecar::{start_sidecar_http, SharedStatus, UiCommand};
+use sidecar::{start_sidecar_http, PetItemView, SharedStatus, UiCommand};
 use state::{PetStateId, RuntimeEvent};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -18,8 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+};
 
 const UDP_ADDR: &str = "127.0.0.1:47891";
 
@@ -28,6 +34,17 @@ fn main() {
     let is_sidecar = args.get(1).map(String::as_str) == Some("sidecar");
 
     let cfg = load_config();
+    let initial_pets: Vec<PetItemView> = discover_pets()
+        .into_iter()
+        .map(|p| PetItemView {
+            id: p.id,
+            display_name: p.display_name,
+            frame_width: p.manifest.frame_width,
+            frame_height: p.manifest.frame_height,
+            grid_columns: p.manifest.grid_columns,
+            grid_rows: p.manifest.resolved_grid_rows(),
+        })
+        .collect();
     let shared_status = Arc::new(Mutex::new(SharedStatus {
         selected_pet: cfg.selected_pet.clone(),
         scale: cfg.scale,
@@ -40,7 +57,7 @@ fn main() {
         last_hook_event: None,
         x: cfg.x.unwrap_or(0),
         y: cfg.y.unwrap_or(0),
-        pets: Vec::new(),
+        pets: initial_pets,
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
@@ -54,18 +71,10 @@ fn main() {
         }
     }
 
-    let _mutex = unsafe {
-        let handle = CreateMutexW(None, false, w!("Local\\AgyMiniPetSingleInstanceMutex"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if is_sidecar {
-                loop {
-                    thread::sleep(std::time::Duration::from_secs(60));
-                }
-            }
-            return;
-        }
-        handle.ok()
-    };
+    let _mutex = acquire_single_instance_mutex(is_sidecar);
+    if _mutex.is_none() {
+        return;
+    }
 
     let (event_tx, event_rx) = mpsc::channel::<RuntimeEvent>();
     let ls_state = Arc::new(Mutex::new((
@@ -265,6 +274,60 @@ fn main() {
     }
 }
 
+/// Sidecar 模式优先接管桌宠窗口（终止旧进程后重新持有单实例互斥锁）；非 Sidecar 若已有实例则直接退出
+fn acquire_single_instance_mutex(is_sidecar: bool) -> Option<HANDLE> {
+    unsafe {
+        for attempt in 0..10 {
+            let Ok(handle) = CreateMutexW(None, false, w!("Local\\AgyMiniPetSingleInstanceMutex")) else {
+                return None;
+            };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(handle);
+            }
+            let _ = CloseHandle(handle);
+            if !is_sidecar {
+                return None;
+            }
+            if attempt == 0 {
+                terminate_other_pet_instances();
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        None
+    }
+}
+
+unsafe fn terminate_other_pet_instances() {
+    let self_pid = std::process::id();
+    let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+        return;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if Process32FirstW(snap, &mut entry).is_ok() {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("agy-mini-pet.exe") && entry.th32ProcessID != self_pid {
+                if let Ok(proc_handle) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                    let _ = TerminateProcess(proc_handle, 0);
+                    let _ = CloseHandle(proc_handle);
+                }
+            }
+            if Process32NextW(snap, &mut entry).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = CloseHandle(snap);
+}
+
 /// 通过 Antigravity 本地 ConversationService 查询会话 (id, title/summary, runState)
 fn fetch_session_info(
     addr: &str,
@@ -278,7 +341,9 @@ fn fetch_session_info(
             json!({ "pageSize": 1, "includeArchived": false }).to_string(),
         ),
     };
-    let v = call_conversation_service(addr, csrf, method, &body)?;
+    let Some(v) = call_conversation_service(addr, csrf, method, &body) else {
+        return None;
+    };
     let conv = if method == "GetConversation" {
         &v
     } else {
