@@ -1,0 +1,10 @@
+{
+  "name": "agy-mini-pet",
+  "displayName": "Antigravity Mini Pet",
+  "version": "0.1.0",
+  "description": "轻量级 Antigravity 桌面宠物插件，兼容 Codex 宠物包（pet.json + spritesheet.webp）并实时响应会话状态。",
+  "logo": "assets/logo.jpg",
+  "homepage": "https://github.com/jjun504/agy-mini-pet",
+  "repository": "https://github.com/jjun504/agy-mini-pet",
+  "license": "MIT"
+}
