@@ -6,13 +6,14 @@ mod sidecar;
 mod state;
 mod win32_ui;
 
-use config::load_config;
+use config::{home_dir, load_config};
 use pet::discover_pets;
 use serde_json::{json, Value};
 use sidecar::{start_sidecar_http, PetItemView, SharedStatus, UiCommand};
 use state::{PetStateId, RuntimeEvent};
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -162,11 +163,28 @@ fn main() {
                                 "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
                             )
                         {
-                            if saw_cancelling || last_run_state == "RUN_STATE_CANCELLING" {
+                            // 读取 transcript.jsonl 尾部，精确区分：手动中断(CANCELED) / 非 Daemon 后台脚本 / 正常完成
+                            thread::sleep(Duration::from_millis(180));
+                            let tail = inspect_transcript_tail(&resolved_id);
+                            if saw_cancelling
+                                || last_run_state == "RUN_STATE_CANCELLING"
+                                || tail.turn_canceled
+                            {
                                 saw_cancelling = false;
+                                let _ = event_tx.send(RuntimeEvent {
+                                    kind: "session.interrupted".to_string(),
+                                    tool: None,
+                                    tool_input: None,
+                                    conversation_id: Some(resolved_id.clone()),
+                                    session_name: Some(name.clone()),
+                                    ls_address: None,
+                                    csrf_token: None,
+                                    prompt: None,
+                                    has_active_subagent: None,
+                                    is_daemon: None,
+                                    background_task: None,
+                                });
                             } else {
-                                // 等待短暂宽限，若纯文本轮次未触发 Stop hook，则补发正常完成事件（不再误判为中断）
-                                thread::sleep(Duration::from_millis(300));
                                 let stop_recent = ls_state
                                     .lock()
                                     .map(|g| g.3.elapsed() < Duration::from_secs(2))
@@ -181,9 +199,13 @@ fn main() {
                                         ls_address: None,
                                         csrf_token: None,
                                         prompt: None,
-                                        has_active_subagent: None,
-                                        is_daemon: None,
-                                        background_task: None,
+                                        has_active_subagent: Some(active_sub),
+                                        is_daemon: Some(false),
+                                        background_task: if tail.has_active_non_daemon_bg {
+                                            Some(true)
+                                        } else {
+                                            None
+                                        },
                                     });
                                 }
                             }
@@ -266,6 +288,21 @@ fn main() {
                             }
                         }
                     }
+                    if matches!(kind_lower.as_str(), "session.stop" | "session.end" | "stop") {
+                        let cid = event
+                            .conversation_id
+                            .clone()
+                            .or_else(|| ls_state.lock().ok().and_then(|g| g.2.clone()));
+                        if let Some(ref cid) = cid {
+                            let tail = inspect_transcript_tail(cid);
+                            if tail.turn_canceled {
+                                event.kind = "session.interrupted".to_string();
+                            } else if tail.has_active_non_daemon_bg {
+                                event.background_task = Some(true);
+                                event.is_daemon = Some(false);
+                            }
+                        }
+                    }
                     let _ = event_tx.send(event);
                 }
             }
@@ -330,6 +367,98 @@ unsafe fn terminate_other_pet_instances() {
         }
     }
     let _ = CloseHandle(snap);
+}
+
+#[derive(Debug, Default)]
+struct TranscriptTailInfo {
+    turn_canceled: bool,
+    has_active_non_daemon_bg: bool,
+}
+
+/// 读取当前会话 transcript.jsonl 尾部（最后 48KB），精确判断本轮是否被 CANCELED 以及是否有未结束的非 Daemon 后台任务
+fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
+    if conv_id.trim().is_empty() {
+        return TranscriptTailInfo::default();
+    }
+    let path = home_dir()
+        .join(".gemini")
+        .join("antigravity")
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let Ok(mut file) = File::open(path) else {
+        return TranscriptTailInfo::default();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let read_start = len.saturating_sub(48 * 1024);
+    if file.seek(SeekFrom::Start(read_start)).is_err() {
+        return TranscriptTailInfo::default();
+    }
+    let mut raw = String::new();
+    let _ = file.read_to_string(&mut raw);
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if read_start > 0 && !lines.is_empty() {
+        lines.remove(0); // 丢弃可能截断的首行
+    }
+
+    let mut active_non_daemon: HashSet<String> = HashSet::new();
+    let mut last_planner_is_daemon = false;
+    let mut turn_canceled = false;
+
+    for line in &lines {
+        if line.contains("\"type\":\"USER_INPUT\"") {
+            turn_canceled = false;
+        }
+        if line.contains("\"type\":\"PLANNER_RESPONSE\"") {
+            // 如果该 PLANNER_RESPONSE 中调用 run_command 且带 IsDaemon:true，则标记紧随其后的后台任务为 Daemon
+            last_planner_is_daemon =
+                line.contains("\\\"IsDaemon\\\":true") || line.contains("\"IsDaemon\":true");
+        }
+        if line.contains("\"status\":\"CANCELED\"")
+            || line.contains("\"status\":\"CANCELLED\"")
+            || line.contains("Step was canceled")
+        {
+            turn_canceled = true;
+        } else if line.contains("\"type\":\"PLANNER_RESPONSE\"")
+            && line.contains("\"status\":\"DONE\"")
+        {
+            // 新的正常模型响应出现，清除之前的取消标记
+            turn_canceled = false;
+        }
+
+        if let Some(pos) = line.find("Tool is running as a background task with task id: ") {
+            let rest = &line[pos + "Tool is running as a background task with task id: ".len()..];
+            let task_id: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '\\' && *c != '"')
+                .collect();
+            if !task_id.is_empty() && !last_planner_is_daemon {
+                active_non_daemon.insert(task_id);
+            }
+            last_planner_is_daemon = false;
+        }
+
+        if let Some(pos) = line.find("Task id \\\"") {
+            let rest = &line[pos + "Task id \\\"".len()..];
+            if let Some(end) = rest.find("\\\" finished with result") {
+                let task_id = &rest[..end];
+                active_non_daemon.remove(task_id);
+            }
+        } else if let Some(pos) = line.find("Task id \"") {
+            let rest = &line[pos + "Task id \"".len()..];
+            if let Some(end) = rest.find("\" finished with result") {
+                let task_id = &rest[..end];
+                active_non_daemon.remove(task_id);
+            }
+        }
+    }
+
+    TranscriptTailInfo {
+        turn_canceled,
+        has_active_non_daemon_bg: !active_non_daemon.is_empty(),
+    }
 }
 
 /// 通过 Antigravity 本地 ConversationService 查询会话 (id, title/summary, runState)

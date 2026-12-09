@@ -261,12 +261,15 @@ impl PetStateMachine {
                 self.bubble_status = Some("等待确认".to_string());
             }
             "session.stop" | "session.end" | "stop" => {
-                if self.active_subagents {
+                if self.active_subagents || event.has_active_subagent == Some(true) {
                     self.pending_stop_for_subagent = true;
                     self.agent_state = PetStateId::Running;
                     self.agent_idle_after_ms = None;
                     self.bubble_status = Some("子任务运行中".to_string());
-                } else if self.pending_bg_task {
+                } else if self.pending_bg_task
+                    || (event.background_task == Some(true) && event.is_daemon != Some(true))
+                {
+                    self.pending_bg_task = true;
                     self.agent_state = PetStateId::Running;
                     self.agent_idle_after_ms = None;
                     self.bubble_status = Some("后台脚本运行中".to_string());
