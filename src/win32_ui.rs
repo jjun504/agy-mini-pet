@@ -314,14 +314,14 @@ impl GdiSurface {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
 
-                fix_pill_text_alpha(
+                fix_pill_text_alpha_rounded(
                     self.bits,
                     self.width as i32,
                     self.height as i32,
-                    card_x + 4,
-                    card_y + 4,
-                    card_w - 8,
-                    card_h - 8,
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
                 );
                 SelectObject(self.hdc, old_font);
 
@@ -426,29 +426,34 @@ unsafe fn draw_capsule_bubble_card(
         ((39u8, 39u8, 44u8), (68u8, 68u8, 76u8))
     };
 
-    // 1. 柔和投影 + 全圆角胶囊底板 + 1px 边框
-    for y in (py - 3).max(0)..(py + ph + 8).min(buf_h) {
+    // 1. 先绘制柔和阴影（严格位于卡片下方，无硬边偏移）
+    for y in (py - 2).max(0)..(py + ph + 8).min(buf_h) {
         for x in (px - 6).max(0)..(px + pw + 6).min(buf_w) {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
+            let d_shadow = sd_rounded_box(fx, fy - 2.0, left, top, right, bottom, radius);
+            if d_shadow < 5.0 {
+                let t = ((5.0 - d_shadow.max(0.0)) / 5.0).clamp(0.0, 1.0);
+                let max_a = if is_light { 26.0 } else { 64.0 };
+                let a = (t * t * max_a) as u8;
+                if a > 0 {
+                    blend_premul(bits, buf_w, x, y, 0, 0, 0, a);
+                }
+            }
+        }
+    }
 
+    // 2. 再把全圆角胶囊底板与 1px 边框抗锯齿合成到阴影之上
+    for y in (py - 1).max(0)..(py + ph + 2).min(buf_h) {
+        for x in (px - 1).max(0)..(px + pw + 2).min(buf_w) {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
             let d_body = sd_rounded_box(fx, fy, left, top, right, bottom, radius);
             if d_body <= 0.5 {
                 let cov = (0.5 - d_body).clamp(0.0, 1.0);
                 let (r, g, b) = if d_body > -1.0 { border } else { bg };
                 let a = (cov * 255.0).round() as u8;
-                put_premul(bits, buf_w, x, y, r, g, b, a);
-                continue;
-            }
-
-            let d_shadow = sd_rounded_box(fx, fy - 2.5, left, top, right, bottom, radius);
-            if d_shadow > 0.0 && d_shadow < 5.5 {
-                let t = 1.0 - d_shadow / 5.5;
-                let max_a = if is_light { 36.0 } else { 75.0 };
-                let a = (t * t * max_a) as u8;
-                if a > 0 {
-                    put_premul(bits, buf_w, x, y, 0, 0, 0, a);
-                }
+                blend_premul(bits, buf_w, x, y, r, g, b, a);
             }
         }
     }
@@ -571,14 +576,14 @@ unsafe fn draw_floating_close_button(
                     bb = (icon_rgb.2 as f32 * icov + bb as f32 * (1.0 - icov)).round() as u8;
                 }
                 let a = (cov * 255.0).round() as u8;
-                put_premul(bits, buf_w, x, y, rr, gg, bb, a);
+                blend_premul(bits, buf_w, x, y, rr, gg, bb, a);
             } else {
-                let sd_shadow = ((dx * dx) + ((dy - 1.2) * (dy - 1.2))).sqrt() - r;
-                if sd_shadow > 0.0 && sd_shadow < 3.2 {
-                    let t = 1.0 - sd_shadow / 3.2;
-                    let a = (t * t * if is_light { 34.0 } else { 68.0 }) as u8;
+                let sd_shadow = ((dx * dx) + ((dy - 1.0) * (dy - 1.0))).sqrt() - r;
+                if sd_shadow > 0.0 && sd_shadow < 3.0 {
+                    let t = 1.0 - sd_shadow / 3.0;
+                    let a = (t * t * if is_light { 24.0 } else { 54.0 }) as u8;
                     if a > 0 {
-                        put_premul(bits, buf_w, x, y, 0, 0, 0, a);
+                        blend_premul(bits, buf_w, x, y, 0, 0, 0, a);
                     }
                 }
             }
@@ -615,7 +620,37 @@ unsafe fn put_premul(bits: *mut u8, buf_w: i32, x: i32, y: i32, r: u8, g: u8, b:
     }
 }
 
-unsafe fn fix_pill_text_alpha(
+#[inline]
+unsafe fn blend_premul(bits: *mut u8, buf_w: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 {
+        return;
+    }
+    let offset = ((y * buf_w + x) * 4) as usize;
+    if a == 255 {
+        *bits.add(offset) = b;
+        *bits.add(offset + 1) = g;
+        *bits.add(offset + 2) = r;
+        *bits.add(offset + 3) = 255;
+        return;
+    }
+    let sa = a as u32;
+    let inv = 255 - sa;
+    let sb = (b as u32 * sa + 127) / 255;
+    let sg = (g as u32 * sa + 127) / 255;
+    let sr = (r as u32 * sa + 127) / 255;
+
+    let db = *bits.add(offset) as u32;
+    let dg = *bits.add(offset + 1) as u32;
+    let dr = *bits.add(offset + 2) as u32;
+    let da = *bits.add(offset + 3) as u32;
+
+    *bits.add(offset) = (sb + (db * inv + 127) / 255).min(255) as u8;
+    *bits.add(offset + 1) = (sg + (dg * inv + 127) / 255).min(255) as u8;
+    *bits.add(offset + 2) = (sr + (dr * inv + 127) / 255).min(255) as u8;
+    *bits.add(offset + 3) = (sa + (da * inv + 127) / 255).min(255) as u8;
+}
+
+unsafe fn fix_pill_text_alpha_rounded(
     bits: *mut u8,
     buf_w: i32,
     buf_h: i32,
@@ -624,12 +659,22 @@ unsafe fn fix_pill_text_alpha(
     pw: i32,
     ph: i32,
 ) {
-    // GDI DrawTextW 会把文字命中的像素 alpha 清为 0；气泡内部是不透明底色，直接补回 255
-    for y in py.max(0)..(py + ph).min(buf_h) {
-        for x in px.max(0)..(px + pw).min(buf_w) {
-            let offset = ((y * buf_w + x) * 4) as usize;
-            if *bits.add(offset + 3) == 0 {
-                *bits.add(offset + 3) = 255;
+    // 仅在圆角胶囊内部（避开边框和四角透明区）把 GDI DrawTextW 清零的 alpha 补回 255
+    let radius = (ph as f32) * 0.5;
+    let left = px as f32;
+    let right = (px + pw) as f32;
+    let top = py as f32;
+    let bottom = (py + ph) as f32;
+
+    for y in (py + 2).max(0)..(py + ph - 2).min(buf_h) {
+        for x in (px + 2).max(0)..(px + pw - 2).min(buf_w) {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            if sd_rounded_box(fx, fy, left, top, right, bottom, radius) <= -1.2 {
+                let offset = ((y * buf_w + x) * 4) as usize;
+                if *bits.add(offset + 3) == 0 {
+                    *bits.add(offset + 3) = 255;
+                }
             }
         }
     }

@@ -68,30 +68,101 @@ fn main() {
     };
 
     let (event_tx, event_rx) = mpsc::channel::<RuntimeEvent>();
-    thread::spawn(move || {
-        let mut ls_address = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+    let ls_state = Arc::new(Mutex::new((
+        std::env::var("ANTIGRAVITY_LS_ADDRESS")
             .ok()
-            .filter(|s| !s.trim().is_empty());
-        let mut csrf_token = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+            .filter(|s| !s.trim().is_empty()),
+        std::env::var("ANTIGRAVITY_CSRF_TOKEN")
             .ok()
-            .filter(|s| !s.trim().is_empty());
-        let mut name_cache: HashMap<String, (String, Instant)> = HashMap::new();
+            .filter(|s| !s.trim().is_empty()),
+        Option::<String>::None, // active conversation_id
+        Instant::now(),         // last_stop_at
+    )));
 
-        // 启动时尝试预取一次当前最近会话名称，避免预览状态时显示默认占位名
-        if let (Some(addr), Some(csrf)) = (ls_address.as_deref(), csrf_token.as_deref()) {
-            if let Some(name) = fetch_session_name(addr, csrf, None) {
-                let _ = event_tx.send(RuntimeEvent {
-                    kind: "session.meta".to_string(),
-                    tool: None,
-                    tool_input: None,
-                    conversation_id: None,
-                    session_name: Some(name),
-                    ls_address: None,
-                    csrf_token: None,
-                    prompt: None,
-                });
+    // 后台轮询 ConversationService：及时感知新对话开始（清除旧的"已完成"）以及中断/取消
+    {
+        let ls_state = Arc::clone(&ls_state);
+        let event_tx = event_tx.clone();
+        thread::spawn(move || {
+            let mut last_run_state = String::new();
+            loop {
+                let (addr, csrf, conv_id, last_stop_at) = ls_state
+                    .lock()
+                    .map(|g| (g.0.clone(), g.1.clone(), g.2.clone(), g.3))
+                    .unwrap_or((None, None, None, Instant::now()));
+
+                if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
+                    if let Some((name, run_state)) = fetch_session_info(addr, csrf, conv_id.as_deref()) {
+                        if run_state == "RUN_STATE_RUNNING" && last_run_state != "RUN_STATE_RUNNING" {
+                            let _ = event_tx.send(RuntimeEvent {
+                                kind: "conversation.running".to_string(),
+                                tool: None,
+                                tool_input: None,
+                                conversation_id: conv_id.clone(),
+                                session_name: Some(name.clone()),
+                                ls_address: None,
+                                csrf_token: None,
+                                prompt: None,
+                            });
+                        } else if run_state == "RUN_STATE_CANCELLING"
+                            && last_run_state != "RUN_STATE_CANCELLING"
+                        {
+                            let _ = event_tx.send(RuntimeEvent {
+                                kind: "session.interrupted".to_string(),
+                                tool: None,
+                                tool_input: None,
+                                conversation_id: conv_id.clone(),
+                                session_name: Some(name.clone()),
+                                ls_address: None,
+                                csrf_token: None,
+                                prompt: None,
+                            });
+                        } else if run_state == "RUN_STATE_IDLE"
+                            && matches!(
+                                last_run_state.as_str(),
+                                "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                            )
+                        {
+                            // 等待短暂宽限，若 Stop hook 未紧随到来则判定为被中断
+                            thread::sleep(Duration::from_millis(800));
+                            let stop_recent = ls_state
+                                .lock()
+                                .map(|g| g.3.elapsed() < Duration::from_secs(3))
+                                .unwrap_or(false);
+                            if !stop_recent && last_stop_at.elapsed() >= Duration::from_secs(2) {
+                                let _ = event_tx.send(RuntimeEvent {
+                                    kind: "session.interrupted".to_string(),
+                                    tool: None,
+                                    tool_input: None,
+                                    conversation_id: conv_id.clone(),
+                                    session_name: Some(name.clone()),
+                                    ls_address: None,
+                                    csrf_token: None,
+                                    prompt: None,
+                                });
+                            }
+                        } else if last_run_state.is_empty() {
+                            let _ = event_tx.send(RuntimeEvent {
+                                kind: "session.meta".to_string(),
+                                tool: None,
+                                tool_input: None,
+                                conversation_id: conv_id.clone(),
+                                session_name: Some(name),
+                                ls_address: None,
+                                csrf_token: None,
+                                prompt: None,
+                            });
+                        }
+                        last_run_state = run_state;
+                    }
+                }
+                thread::sleep(Duration::from_millis(900));
             }
-        }
+        });
+    }
+
+    thread::spawn(move || {
+        let mut name_cache: HashMap<String, (String, Instant)> = HashMap::new();
 
         let Ok(sock) = UdpSocket::bind(UDP_ADDR) else {
             return;
@@ -100,16 +171,27 @@ fn main() {
         loop {
             if let Ok((len, _)) = sock.recv_from(&mut buf) {
                 if let Ok(mut event) = serde_json::from_slice::<RuntimeEvent>(&buf[..len]) {
-                    if let Some(addr) = event.ls_address.clone().filter(|s| !s.trim().is_empty()) {
-                        ls_address = Some(addr);
-                    }
-                    if let Some(csrf) = event.csrf_token.clone().filter(|s| !s.trim().is_empty()) {
-                        csrf_token = Some(csrf);
+                    let kind_lower = event.kind.trim().to_ascii_lowercase();
+                    if let Ok(mut g) = ls_state.lock() {
+                        if let Some(addr) = event.ls_address.clone().filter(|s| !s.trim().is_empty()) {
+                            g.0 = Some(addr);
+                        }
+                        if let Some(csrf) = event.csrf_token.clone().filter(|s| !s.trim().is_empty()) {
+                            g.1 = Some(csrf);
+                        }
+                        if let Some(cid) = event.conversation_id.clone().filter(|s| !s.trim().is_empty()) {
+                            g.2 = Some(cid);
+                        }
+                        if matches!(kind_lower.as_str(), "session.stop" | "session.end" | "stop") {
+                            g.3 = Instant::now();
+                        }
                     }
                     if event.session_name.is_none() {
-                        if let (Some(addr), Some(csrf)) =
-                            (ls_address.as_deref(), csrf_token.as_deref())
-                        {
+                        let (addr, csrf) = ls_state
+                            .lock()
+                            .map(|g| (g.0.clone(), g.1.clone()))
+                            .unwrap_or((None, None));
+                        if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
                             let cache_key = event
                                 .conversation_id
                                 .clone()
@@ -119,11 +201,12 @@ fn main() {
                                 .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(15))
                                 .map(|(n, _)| n.clone());
                             let resolved = cached.or_else(|| {
-                                let fetched = fetch_session_name(
+                                let fetched = fetch_session_info(
                                     addr,
                                     csrf,
                                     event.conversation_id.as_deref(),
-                                );
+                                )
+                                .map(|(n, _)| n);
                                 if let Some(ref name) = fetched {
                                     name_cache.insert(cache_key, (name.clone(), Instant::now()));
                                 }
@@ -146,8 +229,8 @@ fn main() {
     }
 }
 
-/// 通过 Antigravity 本地 ConversationService 查询会话名称（优先 annotations.title，回退 state.summary）
-fn fetch_session_name(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<String> {
+/// 通过 Antigravity 本地 ConversationService 查询会话名称与运行状态 (title/summary, runState)
+fn fetch_session_info(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<(String, String)> {
     let (method, body) = match conv_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => ("GetConversation", json!({ "conversationId": id }).to_string()),
         None => (
@@ -187,8 +270,16 @@ fn fetch_session_name(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<S
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    title
+    let name = title
         .or(summary)
         .map(|s| s.lines().next().unwrap_or(s).trim().to_string())
         .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Current Session".to_string());
+    let run_state = conv
+        .get("state")
+        .and_then(|s| s.get("runState"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((name, run_state))
 }

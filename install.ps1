@@ -104,6 +104,18 @@ $hooksJson = @"
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$hookExeEscaped\" posttoolusefailure",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

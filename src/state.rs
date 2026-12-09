@@ -188,6 +188,17 @@ impl PetStateMachine {
             "session.meta" => {
                 return;
             }
+            "conversation.running" => {
+                // 会话重新开始运行：若此前停留在已完成/待机/出错，立即丢弃旧状态并进入工作中
+                if matches!(
+                    self.agent_state,
+                    PetStateId::Idle | PetStateId::Review | PetStateId::Failed
+                ) {
+                    self.agent_state = PetStateId::Running;
+                    self.agent_idle_after_ms = None;
+                    self.bubble_status = Some("思考中".to_string());
+                }
+            }
             "user.prompt" | "userpromptsubmit" | "postinvocation" => {
                 self.agent_state = PetStateId::Running;
                 self.agent_idle_after_ms = None;
@@ -215,10 +226,15 @@ impl PetStateMachine {
                 self.agent_idle_after_ms = None;
                 self.bubble_status = Some("已完成".to_string());
             }
-            "session.error" | "posttoolusefailure" => {
+            "session.interrupted" | "session.error" | "posttoolusefailure" => {
+                // Failed 动画 1 个周期 = 7 * 140 + 240 = 1220ms，循环 4 次 = 4880ms 后回到 Idle
                 self.agent_state = PetStateId::Failed;
-                self.agent_idle_after_ms = None;
-                self.bubble_status = Some("执行出错".to_string());
+                self.agent_idle_after_ms = Some(now_ms.saturating_add(4 * (7 * 140 + 240)));
+                self.bubble_status = Some(if kind == "session.interrupted" {
+                    "已中断".to_string()
+                } else {
+                    "执行出错".to_string()
+                });
             }
             "thinking" => {
                 self.agent_state = PetStateId::Running;
@@ -277,6 +293,7 @@ impl PetStateMachine {
                 self.bubble_status = None;
             }
             PetStateId::Failed => {
+                self.agent_idle_after_ms = Some(now_ms.saturating_add(4 * (7 * 140 + 240)));
                 self.bubble_status = Some("执行出错".to_string());
             }
         }
