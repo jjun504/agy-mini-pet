@@ -95,8 +95,9 @@ fn main() {
         thread::spawn(move || {
             let mut last_run_state = String::new();
             let mut last_subagent_active = false;
+            let mut saw_cancelling = false;
             loop {
-                let (addr, csrf, conv_id, last_stop_at) = ls_state
+                let (addr, csrf, conv_id, _) = ls_state
                     .lock()
                     .map(|g| (g.0.clone(), g.1.clone(), g.2.clone(), g.3))
                     .unwrap_or((None, None, None, Instant::now()));
@@ -124,6 +125,7 @@ fn main() {
                         }
 
                         if run_state == "RUN_STATE_RUNNING" && last_run_state != "RUN_STATE_RUNNING" {
+                            saw_cancelling = false;
                             let _ = event_tx.send(RuntimeEvent {
                                 kind: "conversation.running".to_string(),
                                 tool: None,
@@ -140,6 +142,7 @@ fn main() {
                         } else if run_state == "RUN_STATE_CANCELLING"
                             && last_run_state != "RUN_STATE_CANCELLING"
                         {
+                            saw_cancelling = true;
                             let _ = event_tx.send(RuntimeEvent {
                                 kind: "session.interrupted".to_string(),
                                 tool: None,
@@ -159,29 +162,30 @@ fn main() {
                                 "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
                             )
                         {
-                            // 等待短暂宽限，若 Stop hook 未紧随到来且无运行中 subagent，则判定为被中断
-                            thread::sleep(Duration::from_millis(800));
-                            let stop_recent = ls_state
-                                .lock()
-                                .map(|g| g.3.elapsed() < Duration::from_secs(3))
-                                .unwrap_or(false);
-                            if !stop_recent
-                                && last_stop_at.elapsed() >= Duration::from_secs(2)
-                                && !active_sub
-                            {
-                                let _ = event_tx.send(RuntimeEvent {
-                                    kind: "session.interrupted".to_string(),
-                                    tool: None,
-                                    tool_input: None,
-                                    conversation_id: Some(resolved_id.clone()),
-                                    session_name: Some(name.clone()),
-                                    ls_address: None,
-                                    csrf_token: None,
-                                    prompt: None,
-                                    has_active_subagent: None,
-                                    is_daemon: None,
-                                    background_task: None,
-                                });
+                            if saw_cancelling || last_run_state == "RUN_STATE_CANCELLING" {
+                                saw_cancelling = false;
+                            } else {
+                                // 等待短暂宽限，若纯文本轮次未触发 Stop hook，则补发正常完成事件（不再误判为中断）
+                                thread::sleep(Duration::from_millis(300));
+                                let stop_recent = ls_state
+                                    .lock()
+                                    .map(|g| g.3.elapsed() < Duration::from_secs(2))
+                                    .unwrap_or(false);
+                                if !stop_recent {
+                                    let _ = event_tx.send(RuntimeEvent {
+                                        kind: "session.stop".to_string(),
+                                        tool: None,
+                                        tool_input: None,
+                                        conversation_id: Some(resolved_id.clone()),
+                                        session_name: Some(name.clone()),
+                                        ls_address: None,
+                                        csrf_token: None,
+                                        prompt: None,
+                                        has_active_subagent: None,
+                                        is_daemon: None,
+                                        background_task: None,
+                                    });
+                                }
                             }
                         } else if last_run_state.is_empty() {
                             let _ = event_tx.send(RuntimeEvent {
@@ -201,7 +205,7 @@ fn main() {
                         last_run_state = run_state;
                     }
                 }
-                thread::sleep(Duration::from_millis(900));
+                thread::sleep(Duration::from_millis(350));
             }
         });
     }
