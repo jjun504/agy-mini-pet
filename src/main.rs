@@ -85,6 +85,7 @@ fn main() {
         let event_tx = event_tx.clone();
         thread::spawn(move || {
             let mut last_run_state = String::new();
+            let mut last_subagent_active = false;
             loop {
                 let (addr, csrf, conv_id, last_stop_at) = ls_state
                     .lock()
@@ -92,17 +93,40 @@ fn main() {
                     .unwrap_or((None, None, None, Instant::now()));
 
                 if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
-                    if let Some((name, run_state)) = fetch_session_info(addr, csrf, conv_id.as_deref()) {
+                    if let Some((resolved_id, name, run_state)) =
+                        fetch_session_info(addr, csrf, conv_id.as_deref())
+                    {
+                        let active_sub = has_running_subagent(addr, csrf, &resolved_id);
+                        if active_sub != last_subagent_active {
+                            last_subagent_active = active_sub;
+                            let _ = event_tx.send(RuntimeEvent {
+                                kind: "subagent.status".to_string(),
+                                tool: None,
+                                tool_input: None,
+                                conversation_id: Some(resolved_id.clone()),
+                                session_name: Some(name.clone()),
+                                ls_address: None,
+                                csrf_token: None,
+                                prompt: None,
+                                has_active_subagent: Some(active_sub),
+                                is_daemon: None,
+                                background_task: None,
+                            });
+                        }
+
                         if run_state == "RUN_STATE_RUNNING" && last_run_state != "RUN_STATE_RUNNING" {
                             let _ = event_tx.send(RuntimeEvent {
                                 kind: "conversation.running".to_string(),
                                 tool: None,
                                 tool_input: None,
-                                conversation_id: conv_id.clone(),
+                                conversation_id: Some(resolved_id.clone()),
                                 session_name: Some(name.clone()),
                                 ls_address: None,
                                 csrf_token: None,
                                 prompt: None,
+                                has_active_subagent: None,
+                                is_daemon: None,
+                                background_task: None,
                             });
                         } else if run_state == "RUN_STATE_CANCELLING"
                             && last_run_state != "RUN_STATE_CANCELLING"
@@ -111,11 +135,14 @@ fn main() {
                                 kind: "session.interrupted".to_string(),
                                 tool: None,
                                 tool_input: None,
-                                conversation_id: conv_id.clone(),
+                                conversation_id: Some(resolved_id.clone()),
                                 session_name: Some(name.clone()),
                                 ls_address: None,
                                 csrf_token: None,
                                 prompt: None,
+                                has_active_subagent: None,
+                                is_daemon: None,
+                                background_task: None,
                             });
                         } else if run_state == "RUN_STATE_IDLE"
                             && matches!(
@@ -123,22 +150,28 @@ fn main() {
                                 "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
                             )
                         {
-                            // 等待短暂宽限，若 Stop hook 未紧随到来则判定为被中断
+                            // 等待短暂宽限，若 Stop hook 未紧随到来且无运行中 subagent，则判定为被中断
                             thread::sleep(Duration::from_millis(800));
                             let stop_recent = ls_state
                                 .lock()
                                 .map(|g| g.3.elapsed() < Duration::from_secs(3))
                                 .unwrap_or(false);
-                            if !stop_recent && last_stop_at.elapsed() >= Duration::from_secs(2) {
+                            if !stop_recent
+                                && last_stop_at.elapsed() >= Duration::from_secs(2)
+                                && !active_sub
+                            {
                                 let _ = event_tx.send(RuntimeEvent {
                                     kind: "session.interrupted".to_string(),
                                     tool: None,
                                     tool_input: None,
-                                    conversation_id: conv_id.clone(),
+                                    conversation_id: Some(resolved_id.clone()),
                                     session_name: Some(name.clone()),
                                     ls_address: None,
                                     csrf_token: None,
                                     prompt: None,
+                                    has_active_subagent: None,
+                                    is_daemon: None,
+                                    background_task: None,
                                 });
                             }
                         } else if last_run_state.is_empty() {
@@ -146,11 +179,14 @@ fn main() {
                                 kind: "session.meta".to_string(),
                                 tool: None,
                                 tool_input: None,
-                                conversation_id: conv_id.clone(),
+                                conversation_id: Some(resolved_id),
                                 session_name: Some(name),
                                 ls_address: None,
                                 csrf_token: None,
                                 prompt: None,
+                                has_active_subagent: None,
+                                is_daemon: None,
+                                background_task: None,
                             });
                         }
                         last_run_state = run_state;
@@ -206,7 +242,7 @@ fn main() {
                                     csrf,
                                     event.conversation_id.as_deref(),
                                 )
-                                .map(|(n, _)| n);
+                                .map(|(_, n, _)| n);
                                 if let Some(ref name) = fetched {
                                     name_cache.insert(cache_key, (name.clone(), Instant::now()));
                                 }
@@ -229,8 +265,12 @@ fn main() {
     }
 }
 
-/// 通过 Antigravity 本地 ConversationService 查询会话名称与运行状态 (title/summary, runState)
-fn fetch_session_info(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<(String, String)> {
+/// 通过 Antigravity 本地 ConversationService 查询会话 (id, title/summary, runState)
+fn fetch_session_info(
+    addr: &str,
+    csrf: &str,
+    conv_id: Option<&str>,
+) -> Option<(String, String, String)> {
     let (method, body) = match conv_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => ("GetConversation", json!({ "conversationId": id }).to_string()),
         None => (
@@ -238,26 +278,17 @@ fn fetch_session_info(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<(
             json!({ "pageSize": 1, "includeArchived": false }).to_string(),
         ),
     };
-    let mut stream = TcpStream::connect(addr).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
-    let req = format!(
-        "POST /product.v1.ConversationService/{method} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let _ = stream.flush();
-
-    let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let json_bytes = &raw[split + 4..];
-    let v: Value = serde_json::from_slice(json_bytes).ok()?;
+    let v = call_conversation_service(addr, csrf, method, &body)?;
     let conv = if method == "GetConversation" {
         &v
     } else {
         v.get("conversations")?.as_array()?.first()?
     };
+    let id = conv
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let title = conv
         .get("annotations")
         .and_then(|a| a.get("title"))
@@ -281,5 +312,50 @@ fn fetch_session_info(addr: &str, csrf: &str, conv_id: Option<&str>) -> Option<(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Some((name, run_state))
+    Some((id, name, run_state))
+}
+
+fn has_running_subagent(addr: &str, csrf: &str, parent_id: &str) -> bool {
+    if parent_id.trim().is_empty() {
+        return false;
+    }
+    let body = json!({
+        "parentConversationId": parent_id,
+        "pageSize": 20,
+        "includeArchived": false
+    })
+    .to_string();
+    let Some(v) = call_conversation_service(addr, csrf, "ListConversations", &body) else {
+        return false;
+    };
+    v.get("conversations")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter().any(|c| {
+                matches!(
+                    c.get("state")
+                        .and_then(|s| s.get("runState"))
+                        .and_then(Value::as_str),
+                    Some("RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING")
+                )
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn call_conversation_service(addr: &str, csrf: &str, method: &str, body: &str) -> Option<Value> {
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+    let req = format!(
+        "POST /product.v1.ConversationService/{method} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnect-Protocol-Version: 1\r\nx-antigravity-csrf-token: {csrf}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    serde_json::from_slice(&raw[split + 4..]).ok()
 }

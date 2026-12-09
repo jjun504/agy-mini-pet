@@ -105,6 +105,12 @@ pub struct RuntimeEvent {
     pub csrf_token: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub has_active_subagent: Option<bool>,
+    #[serde(default)]
+    pub is_daemon: Option<bool>,
+    #[serde(default)]
+    pub background_task: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +124,9 @@ pub struct PetStateMachine {
     agent_idle_after_ms: Option<u64>,
     session_name: Option<String>,
     bubble_status: Option<String>,
+    active_subagents: bool,
+    pending_stop_for_subagent: bool,
+    pending_bg_task: bool,
 
     input_state: Option<(PetStateId, u64)>,
     hovering: bool,
@@ -135,6 +144,9 @@ impl PetStateMachine {
             agent_idle_after_ms: None,
             session_name: None,
             bubble_status: None,
+            active_subagents: false,
+            pending_stop_for_subagent: false,
+            pending_bg_task: false,
             input_state: None,
             hovering: false,
             dragging: None,
@@ -188,7 +200,26 @@ impl PetStateMachine {
             "session.meta" => {
                 return;
             }
+            "subagent.status" => {
+                let active = event.has_active_subagent.unwrap_or(false);
+                self.active_subagents = active;
+                if active {
+                    if self.agent_state == PetStateId::Review {
+                        self.agent_state = PetStateId::Running;
+                        self.agent_idle_after_ms = None;
+                        self.bubble_status = Some("子任务运行中".to_string());
+                        self.pending_stop_for_subagent = true;
+                    }
+                } else if self.pending_stop_for_subagent {
+                    self.pending_stop_for_subagent = false;
+                    self.agent_state = PetStateId::Review;
+                    self.agent_idle_after_ms = None;
+                    self.bubble_status = Some("已完成".to_string());
+                }
+            }
             "conversation.running" => {
+                self.pending_bg_task = false;
+                self.pending_stop_for_subagent = false;
                 // 会话重新开始运行：若此前停留在已完成/待机/出错，立即丢弃旧状态并进入工作中
                 if matches!(
                     self.agent_state,
@@ -200,11 +231,15 @@ impl PetStateMachine {
                 }
             }
             "user.prompt" | "userpromptsubmit" | "postinvocation" => {
+                self.pending_bg_task = false;
+                self.pending_stop_for_subagent = false;
                 self.agent_state = PetStateId::Running;
                 self.agent_idle_after_ms = None;
                 self.bubble_status = Some("思考中".to_string());
             }
             "tool.before" | "pretooluse" => {
+                self.pending_bg_task = false;
+                self.pending_stop_for_subagent = false;
                 let is_review =
                     is_review_tool(event.tool.as_deref()) || is_test_command(event.tool_input.as_ref());
                 self.agent_state = if is_review {
@@ -215,18 +250,35 @@ impl PetStateMachine {
                 self.agent_idle_after_ms = None;
                 self.bubble_status = Some(format_tool_status(event.tool.as_deref(), is_review));
             }
-            "tool.after" | "posttooluse" => {}
+            "tool.after" | "posttooluse" => {
+                if event.background_task == Some(true) && event.is_daemon != Some(true) {
+                    self.pending_bg_task = true;
+                }
+            }
             "permission.waiting" | "session.waiting" | "notification" | "permissionrequest" => {
                 self.agent_state = PetStateId::Waiting;
                 self.agent_idle_after_ms = None;
                 self.bubble_status = Some("等待确认".to_string());
             }
             "session.stop" | "session.end" | "stop" => {
-                self.agent_state = PetStateId::Review;
-                self.agent_idle_after_ms = None;
-                self.bubble_status = Some("已完成".to_string());
+                if self.active_subagents {
+                    self.pending_stop_for_subagent = true;
+                    self.agent_state = PetStateId::Running;
+                    self.agent_idle_after_ms = None;
+                    self.bubble_status = Some("子任务运行中".to_string());
+                } else if self.pending_bg_task {
+                    self.agent_state = PetStateId::Running;
+                    self.agent_idle_after_ms = None;
+                    self.bubble_status = Some("后台脚本运行中".to_string());
+                } else {
+                    self.agent_state = PetStateId::Review;
+                    self.agent_idle_after_ms = None;
+                    self.bubble_status = Some("已完成".to_string());
+                }
             }
             "session.interrupted" | "session.error" | "posttoolusefailure" => {
+                self.pending_bg_task = false;
+                self.pending_stop_for_subagent = false;
                 // Failed 动画 1 个周期 = 7 * 140 + 240 = 1220ms，循环 4 次 = 4880ms 后回到 Idle
                 self.agent_state = PetStateId::Failed;
                 self.agent_idle_after_ms = Some(now_ms.saturating_add(4 * (7 * 140 + 240)));

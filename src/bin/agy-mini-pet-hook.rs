@@ -40,6 +40,27 @@ fn main() {
     let tool_input = parsed
         .as_ref()
         .and_then(|v| v.get("tool_input").or_else(|| v.get("toolInput")).cloned());
+    let is_daemon = tool_input
+        .as_ref()
+        .and_then(|v| v.get("IsDaemon").or_else(|| v.get("isDaemon")))
+        .and_then(Value::as_bool);
+    let background_task = parsed.as_ref().and_then(|v| {
+        let resp = v
+            .get("tool_response")
+            .or_else(|| v.get("toolResponse"))
+            .or_else(|| v.get("output"))
+            .or_else(|| v.get("result"))?;
+        let text = match resp {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("running as a background task") || lower.contains("background task with task id") {
+            Some(true)
+        } else {
+            None
+        }
+    });
     let conversation_id = std::env::var("ANTIGRAVITY_CONVERSATION_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -71,6 +92,8 @@ fn main() {
         "kind": kind,
         "tool": tool,
         "toolInput": tool_input,
+        "isDaemon": is_daemon,
+        "backgroundTask": background_task,
         "conversationId": conversation_id,
         "lsAddress": ls_address,
         "csrfToken": csrf_token,
