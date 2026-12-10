@@ -406,57 +406,72 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
     let mut active_non_daemon: HashSet<String> = HashSet::new();
     let mut last_planner_is_daemon = false;
     let mut turn_canceled = false;
+    let mut turn_finished_normally = true;
 
     for line in &lines {
         if line.contains("\"type\":\"USER_INPUT\"") {
             turn_canceled = false;
+            turn_finished_normally = false;
         }
         if line.contains("\"type\":\"PLANNER_RESPONSE\"") {
             // 如果该 PLANNER_RESPONSE 中调用 run_command 且带 IsDaemon:true，则标记紧随其后的后台任务为 Daemon
             last_planner_is_daemon =
                 line.contains("\\\"IsDaemon\\\":true") || line.contains("\"IsDaemon\":true");
+            if line.contains("\"status\":\"DONE\"") {
+                if line.contains("\"tool_calls\"") {
+                    turn_finished_normally = false;
+                } else {
+                    turn_finished_normally = true;
+                    turn_canceled = false;
+                }
+            }
         }
         if line.contains("\"status\":\"CANCELED\"")
             || line.contains("\"status\":\"CANCELLED\"")
             || line.contains("Step was canceled")
         {
             turn_canceled = true;
-        } else if line.contains("\"type\":\"PLANNER_RESPONSE\"")
-            && line.contains("\"status\":\"DONE\"")
-        {
-            // 新的正常模型响应出现，清除之前的取消标记
-            turn_canceled = false;
+            turn_finished_normally = false;
         }
 
-        if let Some(pos) = line.find("Tool is running as a background task with task id: ") {
-            let rest = &line[pos + "Tool is running as a background task with task id: ".len()..];
-            let task_id: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '\\' && *c != '"')
-                .collect();
-            if !task_id.is_empty() && !last_planner_is_daemon {
-                active_non_daemon.insert(task_id);
+        // 仅从真实工具步骤 (type: GENERIC) 中提取后台任务 ID，避免误匹配正文文本
+        if line.contains("\"type\":\"GENERIC\"") {
+            if let Some(pos) = line.find("Tool is running as a background task with task id: ") {
+                let rest =
+                    &line[pos + "Tool is running as a background task with task id: ".len()..];
+                let task_id: String = rest
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '\\' && *c != '"')
+                    .collect();
+                if task_id.contains("/task-") && !last_planner_is_daemon {
+                    active_non_daemon.insert(task_id);
+                }
+                last_planner_is_daemon = false;
             }
-            last_planner_is_daemon = false;
         }
 
-        if let Some(pos) = line.find("Task id \\\"") {
-            let rest = &line[pos + "Task id \\\"".len()..];
-            if let Some(end) = rest.find("\\\" finished with result") {
-                let task_id = &rest[..end];
-                active_non_daemon.remove(task_id);
+        if line.contains("\"type\":\"SYSTEM_MESSAGE\"") {
+            if line.contains("All your subagents and background tasks have been stopped") {
+                active_non_daemon.clear();
             }
-        } else if let Some(pos) = line.find("Task id \"") {
-            let rest = &line[pos + "Task id \"".len()..];
-            if let Some(end) = rest.find("\" finished with result") {
-                let task_id = &rest[..end];
-                active_non_daemon.remove(task_id);
+            if let Some(pos) = line.find("Task id \\\"") {
+                let rest = &line[pos + "Task id \\\"".len()..];
+                if let Some(end) = rest.find("\\\" finished with result") {
+                    let task_id = &rest[..end];
+                    active_non_daemon.remove(task_id);
+                }
+            } else if let Some(pos) = line.find("Task id \"") {
+                let rest = &line[pos + "Task id \"".len()..];
+                if let Some(end) = rest.find("\" finished with result") {
+                    let task_id = &rest[..end];
+                    active_non_daemon.remove(task_id);
+                }
             }
         }
     }
 
     TranscriptTailInfo {
-        turn_canceled,
+        turn_canceled: turn_canceled || !turn_finished_normally,
         has_active_non_daemon_bg: !active_non_daemon.is_empty(),
     }
 }
