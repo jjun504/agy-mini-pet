@@ -326,8 +326,8 @@ impl GdiSurface {
                 SelectObject(self.hdc, old_font);
 
                 // 气泡右上角边框外的独立圆形关闭按钮 (×)
-                let close_cx = (card_x + card_w - 8).min(self.width as i32 - 11);
-                let close_cy = (card_y + 11).max(10);
+                let close_cx = (card_x + card_w - 6).min(self.width as i32 - 11);
+                let close_cy = (card_y + 9).max(10);
                 draw_floating_close_button(
                     self.bits,
                     self.width as i32,
