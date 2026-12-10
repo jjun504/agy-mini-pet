@@ -7,10 +7,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::AtomicIsize;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const REPO_SLUG: &str = "jjun504/agy-mini-pet";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +37,8 @@ pub struct SharedStatus {
     pub show_bubble: bool,
     pub visible: bool,
     pub always_on_top: bool,
+    pub language: String,
+    pub version: String,
     pub active_state: PetStateId,
     pub status_text: Option<String>,
     pub last_hook_event: Option<String>,
@@ -48,6 +55,7 @@ pub enum UiCommand {
     SetShowBubble(bool),
     SetVisible(bool),
     SetAlwaysOnTop(bool),
+    SetLanguage(String),
     ResetPosition { center: bool },
     PreviewState(PetStateId),
     RescanPets,
@@ -62,9 +70,11 @@ enum ActionRequest {
     SetShowBubble { show_bubble: bool },
     SetVisible { visible: bool },
     SetAlwaysOnTop { always_on_top: bool },
+    SetLanguage { language: String },
     ResetPosition { #[serde(default)] center: bool },
     PreviewState { state: PetStateId },
     RescanPets,
+    ApplyUpdate,
 }
 
 type ThumbCache = Arc<Mutex<HashMap<String, Vec<u8>>>>;
@@ -186,6 +196,26 @@ fn handle_connection(
                 preload.as_bytes(),
             );
         }
+        ("GET", "/api/update-check") => {
+            let current = env!("CARGO_PKG_VERSION").to_string();
+            let latest = fetch_latest_version();
+            let update_available = latest
+                .as_deref()
+                .map(|l| is_newer_version(l, &current))
+                .unwrap_or(false);
+            let body = json!({
+                "currentVersion": current,
+                "latestVersion": latest,
+                "updateAvailable": update_available,
+            })
+            .to_string();
+            write_response(
+                &mut stream,
+                200,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            );
+        }
         ("GET", "/api/state") => {
             let json_str = status
                 .lock()
@@ -281,6 +311,17 @@ fn handle_connection(
             let parsed: Result<ActionRequest, _> = serde_json::from_slice(&body_bytes);
             match parsed {
                 Ok(req) => {
+                    if matches!(req, ActionRequest::ApplyUpdate) {
+                        spawn_hot_update();
+                        let body = json!({ "ok": true, "updating": true }).to_string();
+                        write_response(
+                            &mut stream,
+                            200,
+                            "application/json; charset=utf-8",
+                            body.as_bytes(),
+                        );
+                        return;
+                    }
                     let cmd = match req {
                         ActionRequest::SelectPet { id } => UiCommand::SelectPet(id),
                         ActionRequest::SetScale { scale } => UiCommand::SetScale(scale),
@@ -294,6 +335,9 @@ fn handle_connection(
                         ActionRequest::SetAlwaysOnTop { always_on_top } => {
                             UiCommand::SetAlwaysOnTop(always_on_top)
                         }
+                        ActionRequest::SetLanguage { language } => {
+                            UiCommand::SetLanguage(language)
+                        }
                         ActionRequest::ResetPosition { center } => {
                             UiCommand::ResetPosition { center }
                         }
@@ -304,6 +348,7 @@ fn handle_connection(
                             }
                             UiCommand::RescanPets
                         }
+                        ActionRequest::ApplyUpdate => unreachable!(),
                     };
                     let _ = cmd_tx.send(cmd);
                     crate::win32_ui::wake_ui_window(ui_hwnd);
@@ -339,6 +384,67 @@ fn handle_connection(
             write_response(&mut stream, 404, "text/plain", b"Not found");
         }
     }
+}
+
+fn fetch_latest_version() -> Option<String> {
+    let api_url = format!("https://api.github.com/repos/{REPO_SLUG}/releases/latest");
+    if let Ok(out) = Command::new("curl.exe")
+        .args(["-fsSL", "--max-time", "5", "-A", "agy-mini-pet", &api_url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                if let Some(tag) = v.get("tag_name").and_then(Value::as_str) {
+                    let clean = tag.trim().trim_start_matches('v').to_string();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    let raw_url = format!("https://raw.githubusercontent.com/{REPO_SLUG}/main/plugin.json");
+    let out = Command::new("curl.exe")
+        .args(["-fsSL", "--max-time", "5", "-A", "agy-mini-pet", &raw_url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.get("version")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_semver(s: &str) -> (u64, u64, u64) {
+    let mut parts = s
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-'])
+        .filter_map(|p| p.parse::<u64>().ok());
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    parse_semver(latest) > parse_semver(current)
+}
+
+fn spawn_hot_update() {
+    let script = format!(
+        "Start-Sleep -Milliseconds 300; irm https://raw.githubusercontent.com/{REPO_SLUG}/main/install.ps1 | iex; $exe = Join-Path $env:USERPROFILE '.gemini\\config\\plugins\\agy-mini-pet\\bin\\agy-mini-pet.exe'; if ((Test-Path $exe) -and -not (Get-Process agy-mini-pet -ErrorAction SilentlyContinue)) {{ Start-Process -FilePath $exe -WindowStyle Hidden }}"
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 fn load_host_preload() -> String {
@@ -448,9 +554,26 @@ const SIDEBAR_HTML: &str = r#"<!doctype html>
     padding: 12px;
     line-height: 1.45;
   }
-  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
-  .title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
-  .badge { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; background: rgba(59,130,246,.15); color: var(--accent); font-weight: 500; }
+  .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; gap: 8px; }
+  .title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .header-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .lang-btn { font-size: 11px; padding: 2px 7px; border-radius: 6px; font-weight: 500; }
+  .update-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(59,130,246,.12);
+    border: 1px solid rgba(59,130,246,.35);
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+  }
+  .update-banner.show { display: flex; }
+  .update-text { font-size: 12px; font-weight: 500; color: var(--fg); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+  .btn-primary:hover { opacity: .9; }
+  .btn-primary:disabled { opacity: .6; cursor: default; }
   .card {
     background: var(--card);
     border: 1px solid var(--border);
@@ -507,25 +630,34 @@ const SIDEBAR_HTML: &str = r#"<!doctype html>
 <body>
   <div class="header">
     <div class="title"><img src="/api/logo" alt="" style="width:20px;height:20px;border-radius:6px;object-fit:cover;" onerror="this.style.display='none'" />Antigravity Mini Pet</div>
-    <span class="meta" id="metaInfo">加载中...</span>
+    <div class="header-right">
+      <button class="lang-btn" id="btnCheckUpdate" title="Check Updates">v0.1.0</button>
+      <button class="lang-btn" id="btnLang">EN</button>
+    </div>
+  </div>
+  <div class="meta" id="metaInfo" style="margin-bottom:10px;">加载中...</div>
+
+  <div class="update-banner" id="updateBanner">
+    <span class="update-text" id="updateText"></span>
+    <button class="btn-primary" id="btnApplyUpdate"></button>
   </div>
 
   <div class="card">
-    <div class="card-title">桌宠窗口</div>
+    <div class="card-title" id="tWinTitle">桌宠窗口</div>
     <div class="row">
-      <span>显示桌面宠物</span>
-      <button class="switch" id="toggleVisible" aria-label="显示桌面宠物"></button>
+      <span id="tShowPet">显示桌面宠物</span>
+      <button class="switch" id="toggleVisible" aria-label="Show Pet"></button>
     </div>
     <div class="row">
-      <span>头顶工作状态气泡</span>
-      <button class="switch" id="toggleBubble" aria-label="头顶工作状态气泡"></button>
+      <span id="tShowBubble">工作状态气泡</span>
+      <button class="switch" id="toggleBubble" aria-label="Show Bubble"></button>
     </div>
     <div class="row">
-      <span>窗口置顶</span>
-      <button class="switch" id="toggleTopmost" aria-label="窗口置顶"></button>
+      <span id="tAlwaysTop">窗口置顶</span>
+      <button class="switch" id="toggleTopmost" aria-label="Always on Top"></button>
     </div>
     <div class="row">
-      <span>位置重置</span>
+      <span id="tResetPos">位置重置</span>
       <div class="btn-group">
         <button id="btnCenter">移到屏幕中央</button>
         <button id="btnBottomRight">右下角</button>
@@ -534,16 +666,16 @@ const SIDEBAR_HTML: &str = r#"<!doctype html>
   </div>
 
   <div class="card">
-    <div class="card-title">待机 (Idle) 速度 &amp; 缩放</div>
+    <div class="card-title" id="tSpeedTitle">待机速度 &amp; 缩放</div>
     <div class="row">
-      <span>Idle 速度</span>
+      <span id="tIdleSpeed">Idle 速度</span>
       <div class="slider-wrap">
         <input type="range" id="idleSpeedSlider" min="0.1" max="2.0" step="0.05" value="1.0" />
         <span class="slider-val" id="idleSpeedVal">1.00x</span>
       </div>
     </div>
     <div class="row">
-      <span>缩放比例</span>
+      <span id="tScale">缩放比例</span>
       <div class="slider-wrap">
         <input type="range" id="scaleSlider" min="0.3" max="1.8" step="0.05" value="0.75" />
         <span class="slider-val" id="scaleVal">75%</span>
@@ -553,16 +685,16 @@ const SIDEBAR_HTML: &str = r#"<!doctype html>
 
   <div class="card">
     <div class="card-title">
-      <span>宠物皮肤（兼容 Codex Pets）</span>
+      <span id="tSkinsTitle">宠物皮肤（兼容 Codex Pets）</span>
       <button id="btnRescan">重新扫描</button>
     </div>
     <div class="pet-grid" id="petGrid"></div>
-    <div class="hint">终端运行 <code>npx codex-pets add &lt;宠物名&gt;</code> 后点「重新扫描」即可切换。</div>
+    <div class="hint" id="tSkinsHint">终端运行 <code>npx codex-pets add &lt;宠物名&gt;</code> 后点「重新扫描」即可切换。</div>
   </div>
 
   <div class="card">
     <div class="card-title">
-      <span>预览动作</span>
+      <span id="tPreviewTitle">预览动作</span>
       <span class="meta" id="hookMeta"></span>
     </div>
     <div class="btn-group" id="stateGroup"></div>
@@ -570,12 +702,68 @@ const SIDEBAR_HTML: &str = r#"<!doctype html>
 
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
-const STATES = [
-  ['idle', '待机'], ['running', '工作中'], ['review', '已完成/审查'],
-  ['waiting', '等待确认'], ['waving', '打招呼'], ['jumping', '跳跃'], ['failed', '出错']
-];
+const I18N = {
+  zh: {
+    langBtn: 'EN',
+    winTitle: '桌宠窗口',
+    showPet: '显示桌面宠物',
+    showBubble: '工作状态气泡',
+    alwaysTop: '窗口置顶',
+    resetPos: '位置重置',
+    center: '屏幕中央',
+    bottomRight: '右下角',
+    speedTitle: '待机速度 & 缩放',
+    idleSpeed: 'Idle 速度',
+    scale: '缩放比例',
+    skinsTitle: '宠物皮肤（兼容 Codex Pets）',
+    rescan: '重新扫描',
+    skinsHint: '终端运行 <code>npx codex-pets add &lt;宠物名&gt;</code> 后点「重新扫描」即可切换。',
+    previewTitle: '预览动作',
+    waitingHook: '等待 Hook 事件',
+    recentHook: '最近 Hook: ',
+    updateFound: (v) => `发现新版本 v${v}`,
+    updateBtn: '立即热更新',
+    updating: '正在热更新...',
+    upToDate: '已是最新',
+    states: {
+      idle: '待机', running: '工作中', review: '已完成/审查',
+      waiting: '等待确认', waving: '打招呼', jumping: '跳跃', failed: '出错'
+    },
+  },
+  en: {
+    langBtn: '中',
+    winTitle: 'Pet Window',
+    showPet: 'Show Desktop Pet',
+    showBubble: 'Status Bubble',
+    alwaysTop: 'Always on Top',
+    resetPos: 'Position',
+    center: 'Center',
+    bottomRight: 'Bottom Right',
+    speedTitle: 'Idle Speed & Scale',
+    idleSpeed: 'Idle Speed',
+    scale: 'Scale',
+    skinsTitle: 'Pet Skins (Codex Pets)',
+    rescan: 'Rescan',
+    skinsHint: 'Run <code>npx codex-pets add &lt;name&gt;</code> then click Rescan.',
+    previewTitle: 'Preview States',
+    waitingHook: 'Waiting for Hook',
+    recentHook: 'Last Hook: ',
+    updateFound: (v) => `Update v${v} available`,
+    updateBtn: 'Hot Update',
+    updating: 'Updating...',
+    upToDate: 'Up to date',
+    states: {
+      idle: 'Idle', running: 'Running', review: 'Done / Review',
+      waiting: 'Waiting', waving: 'Waving', jumping: 'Jumping', failed: 'Failed'
+    },
+  },
+};
+const STATE_IDS = ['idle', 'running', 'review', 'waiting', 'waving', 'jumping', 'failed'];
 
 let latestState = null;
+let currentLang = 'zh';
+let updateInfo = null;
+let isUpdating = false;
 let renderedPetsKey = '';
 let thumbRev = 0;
 let draggingIdle = false;
@@ -596,12 +784,66 @@ async function api(path, body) {
   return data;
 }
 
+function applyLang(lang) {
+  currentLang = lang === 'en' ? 'en' : 'zh';
+  const t = I18N[currentLang];
+  document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
+  document.getElementById('btnLang').textContent = t.langBtn;
+  document.getElementById('tWinTitle').textContent = t.winTitle;
+  document.getElementById('tShowPet').textContent = t.showPet;
+  document.getElementById('tShowBubble').textContent = t.showBubble;
+  document.getElementById('tAlwaysTop').textContent = t.alwaysTop;
+  document.getElementById('tResetPos').textContent = t.resetPos;
+  document.getElementById('btnCenter').textContent = t.center;
+  document.getElementById('btnBottomRight').textContent = t.bottomRight;
+  document.getElementById('tSpeedTitle').textContent = t.speedTitle;
+  document.getElementById('tIdleSpeed').textContent = t.idleSpeed;
+  document.getElementById('tScale').textContent = t.scale;
+  document.getElementById('tSkinsTitle').textContent = t.skinsTitle;
+  document.getElementById('btnRescan').textContent = t.rescan;
+  document.getElementById('tSkinsHint').innerHTML = t.skinsHint;
+  document.getElementById('tPreviewTitle').textContent = t.previewTitle;
+  for (const b of document.querySelectorAll('#stateGroup button')) {
+    b.textContent = t.states[b.dataset.id] || b.dataset.id;
+  }
+  renderUpdateBanner();
+}
+
+function renderUpdateBanner() {
+  const t = I18N[currentLang];
+  const banner = document.getElementById('updateBanner');
+  const btn = document.getElementById('btnApplyUpdate');
+  const verBtn = document.getElementById('btnCheckUpdate');
+  const curVer = (latestState && latestState.version) || (updateInfo && updateInfo.currentVersion) || '0.1.0';
+  verBtn.textContent = `v${curVer}`;
+  if (updateInfo && updateInfo.updateAvailable && updateInfo.latestVersion) {
+    banner.classList.add('show');
+    document.getElementById('updateText').textContent = t.updateFound(updateInfo.latestVersion);
+    btn.textContent = isUpdating ? t.updating : t.updateBtn;
+    btn.disabled = isUpdating;
+  } else {
+    banner.classList.remove('show');
+  }
+}
+
+function checkUpdates(manual) {
+  api('/api/update-check').then((info) => {
+    updateInfo = info;
+    renderUpdateBanner();
+    if (manual && !info.updateAvailable) {
+      const verBtn = document.getElementById('btnCheckUpdate');
+      verBtn.textContent = I18N[currentLang].upToDate;
+      setTimeout(renderUpdateBanner, 1800);
+    }
+  }).catch(() => {});
+}
+
 function initStaticControls() {
   const stg = document.getElementById('stateGroup');
-  for (const [id, label] of STATES) {
+  for (const id of STATE_IDS) {
     const b = document.createElement('button');
     b.dataset.id = id;
-    b.textContent = label;
+    b.textContent = I18N[currentLang].states[id];
     b.onclick = () => api('/api/action', { action: 'previewState', state: id }).then(render).catch(() => {});
     stg.appendChild(b);
   }
@@ -640,9 +882,15 @@ function initStaticControls() {
 function render(s) {
   if (!s || typeof s !== 'object' || !Array.isArray(s.pets)) return;
   latestState = s;
+  if (s.language && s.language !== currentLang) {
+    applyLang(s.language);
+  } else {
+    renderUpdateBanner();
+  }
+  const t = I18N[currentLang];
   const txt = s.statusText ? ` · ${s.statusText}` : '';
   document.getElementById('metaInfo').textContent = `${s.activeState || 'idle'}${txt} (${s.x}, ${s.y})`;
-  document.getElementById('hookMeta').textContent = s.lastHookEvent ? `最近Hook: ${s.lastHookEvent}` : '等待Hook事件';
+  document.getElementById('hookMeta').textContent = s.lastHookEvent ? `${t.recentHook}${s.lastHookEvent}` : t.waitingHook;
 
   document.getElementById('toggleVisible').classList.toggle('on', !!s.visible);
   document.getElementById('toggleBubble').classList.toggle('on', s.showBubble !== false);
@@ -663,7 +911,6 @@ function render(s) {
     b.classList.toggle('active', s.activeState === b.dataset.id);
   }
 
-  // 仅在皮肤列表变化或手动重新扫描时重建网格，使用轻量 PNG 缩略图避免加载失败或闪烁
   const pets = s.pets || [];
   const petsKey = `${thumbRev}|` + pets.map(p => `${p.id}:${p.displayName}`).join('|');
   const pg = document.getElementById('petGrid');
@@ -694,6 +941,24 @@ function render(s) {
 }
 
 initStaticControls();
+applyLang(currentLang);
+document.getElementById('btnLang').onclick = () => {
+  const next = currentLang === 'zh' ? 'en' : 'zh';
+  applyLang(next);
+  api('/api/action', { action: 'setLanguage', language: next }).then(render).catch(() => {});
+};
+document.getElementById('btnCheckUpdate').onclick = () => checkUpdates(true);
+document.getElementById('btnApplyUpdate').onclick = () => {
+  if (isUpdating) return;
+  isUpdating = true;
+  renderUpdateBanner();
+  api('/api/action', { action: 'applyUpdate' }).catch(() => {});
+  setTimeout(() => {
+    isUpdating = false;
+    checkUpdates(false);
+    refreshState();
+  }, 4500);
+};
 document.getElementById('toggleVisible').onclick = () => latestState && api('/api/action', { action: 'setVisible', visible: !latestState.visible }).then(render).catch(() => {});
 document.getElementById('toggleBubble').onclick = () => latestState && api('/api/action', { action: 'setShowBubble', showBubble: !latestState.showBubble }).then(render).catch(() => {});
 document.getElementById('toggleTopmost').onclick = () => latestState && api('/api/action', { action: 'setAlwaysOnTop', alwaysOnTop: !latestState.alwaysOnTop }).then(render).catch(() => {});
@@ -732,6 +997,7 @@ if (!document.hidden) {
   refreshState();
   startPolling();
 }
+checkUpdates(false);
 </script>
 </body>
 </html>

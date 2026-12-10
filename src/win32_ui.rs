@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -29,18 +29,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
-    TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, GW_OWNER,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_HAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE,
+    GWLP_USERDATA, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    ULW_ALPHA, WM_ACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -64,27 +62,17 @@ const MIN_WIN_WIDTH: u32 = 268; // 对齐 Codex Mini Pet 宽胶囊卡片宽度
 const CMD_RESCAN: u32 = 1001;
 const CMD_TOGGLE_TOPMOST: u32 = 1002;
 const CMD_HIDE: u32 = 1004;
-const CMD_EXIT: u32 = 1003;
-const CMD_SCALE_BASE: u32 = 1100;
 const CMD_TEST_BASE: u32 = 1200;
 const CMD_PET_BASE: u32 = 2000;
 
-const SCALE_PRESETS: &[(f32, &str)] = &[
-    (0.50, "50%"),
-    (0.75, "75%"),
-    (1.00, "100%"),
-    (1.25, "125%"),
-    (1.50, "150%"),
-];
-
-const TEST_STATES: &[(PetStateId, &str)] = &[
-    (PetStateId::Idle, "待机 (Idle)"),
-    (PetStateId::Running, "工作中 (Running)"),
-    (PetStateId::Review, "已完成/审查 (Review)"),
-    (PetStateId::Waiting, "等待确认 (Waiting)"),
-    (PetStateId::Waving, "打招呼 (Waving)"),
-    (PetStateId::Jumping, "跳跃 (Jumping)"),
-    (PetStateId::Failed, "出错 (Failed)"),
+const TEST_STATES: &[(PetStateId, &str, &str)] = &[
+    (PetStateId::Idle, "待机", "Idle"),
+    (PetStateId::Running, "工作中", "Running"),
+    (PetStateId::Review, "已完成", "Done"),
+    (PetStateId::Waiting, "等待确认", "Waiting"),
+    (PetStateId::Waving, "打招呼", "Waving"),
+    (PetStateId::Jumping, "跳跃", "Jumping"),
+    (PetStateId::Failed, "出错", "Failed"),
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -177,6 +165,7 @@ struct StatusKey {
     show_bubble: bool,
     visible: bool,
     always_on_top: bool,
+    language: String,
     active_state: PetStateId,
     status_text: Option<String>,
     last_hook_event: Option<String>,
@@ -918,6 +907,7 @@ impl WindowApp {
                     && prev.show_bubble == self.config.show_bubble
                     && prev.visible == self.config.visible
                     && prev.always_on_top == self.config.always_on_top
+                    && prev.language == self.config.language
                     && prev.selected_pet == self.sheet.info.id
                     && prev.status_text.as_deref() == status_text
                     && prev.last_hook_event == self.last_hook_event
@@ -933,6 +923,7 @@ impl WindowApp {
             show_bubble: self.config.show_bubble,
             visible: self.config.visible,
             always_on_top: self.config.always_on_top,
+            language: self.config.language.clone(),
             active_state,
             status_text: status_text.map(ToString::to_string),
             last_hook_event: self.last_hook_event.clone(),
@@ -946,6 +937,7 @@ impl WindowApp {
             s.show_bubble = self.config.show_bubble;
             s.visible = self.config.visible;
             s.always_on_top = self.config.always_on_top;
+            s.language = self.config.language.clone();
             s.active_state = active_state;
             s.status_text = status_text.map(ToString::to_string);
             s.last_hook_event = self.last_hook_event.clone();
@@ -1057,6 +1049,10 @@ impl WindowApp {
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
                     }
+                }
+                UiCommand::SetLanguage(lang) => {
+                    self.config.language = if lang == "en" { "en" } else { "zh" }.to_string();
+                    save_config(&self.config);
                 }
                 UiCommand::ResetPosition { center } => {
                     let (nx, ny) = compute_preset_position(
@@ -1233,106 +1229,101 @@ impl WindowApp {
     }
 
     fn show_context_menu(&mut self, hwnd: HWND) {
+        let is_en = self.config.language == "en";
+        let mut pt = POINT::default();
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let Ok(pet_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(menu);
-                return;
-            };
-            for (idx, pet) in self.pets.iter().enumerate() {
-                let flags = MF_STRING
-                    | if pet.id == self.sheet.info.id {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    };
-                let label = wide_null(&pet.display_name);
-                let _ = AppendMenuW(
-                    pet_menu,
-                    flags,
-                    (CMD_PET_BASE + idx as u32) as usize,
-                    PCWSTR(label.as_ptr()),
-                );
-            }
-            let _ = AppendMenuW(pet_menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(pet_menu, MF_STRING, CMD_RESCAN as usize, w!("重新扫描宠物目录"));
-            let _ = AppendMenuW(menu, MF_POPUP, pet_menu.0 as usize, w!("切换宠物"));
-
-            let Ok(scale_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(menu);
-                return;
-            };
-            for (idx, (val, label_str)) in SCALE_PRESETS.iter().enumerate() {
-                let checked = (self.config.scale - *val).abs() < 0.02;
-                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-                let label = wide_null(label_str);
-                let _ = AppendMenuW(
-                    scale_menu,
-                    flags,
-                    (CMD_SCALE_BASE + idx as u32) as usize,
-                    PCWSTR(label.as_ptr()),
-                );
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, scale_menu.0 as usize, w!("缩放比例"));
-
-            let Ok(test_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(menu);
-                return;
-            };
-            for (idx, (_, label_str)) in TEST_STATES.iter().enumerate() {
-                let label = wide_null(label_str);
-                let _ = AppendMenuW(
-                    test_menu,
-                    MF_STRING,
-                    (CMD_TEST_BASE + idx as u32) as usize,
-                    PCWSTR(label.as_ptr()),
-                );
-            }
-            let _ = AppendMenuW(menu, MF_POPUP, test_menu.0 as usize, w!("预览动作"));
-
-            let topmost_flags = MF_STRING
-                | if self.config.always_on_top {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(menu, topmost_flags, CMD_TOGGLE_TOPMOST as usize, w!("置顶显示"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE as usize, w!("隐藏桌宠（可在侧栏重新开启）"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("退出桌宠"));
-
-            let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            )
-            .0 as u32;
-            let _ = DestroyMenu(menu);
+        }
 
-            if cmd == 0 {
-                return;
-            }
-            if cmd == CMD_EXIT {
-                let _ = DestroyWindow(hwnd);
-            } else if cmd == CMD_HIDE {
-                self.config.visible = false;
-                save_config(&self.config);
+        let pet_items: Vec<MenuItem> = self
+            .pets
+            .iter()
+            .enumerate()
+            .map(|(idx, pet)| MenuItem {
+                label: pet.display_name.clone(),
+                cmd: Some(CMD_PET_BASE + idx as u32),
+                checked: pet.id == self.sheet.info.id,
+                submenu_id: None,
+                separator_before: false,
+            })
+            .chain(std::iter::once(MenuItem {
+                label: if is_en { "Rescan" } else { "重新扫描" }.to_string(),
+                cmd: Some(CMD_RESCAN),
+                checked: false,
+                submenu_id: None,
+                separator_before: true,
+            }))
+            .collect();
+
+        let state_items: Vec<MenuItem> = TEST_STATES
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, zh, en))| MenuItem {
+                label: if is_en { *en } else { *zh }.to_string(),
+                cmd: Some(CMD_TEST_BASE + idx as u32),
+                checked: false,
+                submenu_id: None,
+                separator_before: false,
+            })
+            .collect();
+
+        let root_items = vec![
+            MenuItem {
+                label: if is_en { "Switch Pet" } else { "切换宠物" }.to_string(),
+                cmd: None,
+                checked: false,
+                submenu_id: Some(0),
+                separator_before: false,
+            },
+            MenuItem {
+                label: if is_en { "Preview" } else { "预览动作" }.to_string(),
+                cmd: None,
+                checked: false,
+                submenu_id: Some(1),
+                separator_before: false,
+            },
+            MenuItem {
+                label: if is_en { "Always on Top" } else { "置顶显示" }.to_string(),
+                cmd: Some(CMD_TOGGLE_TOPMOST),
+                checked: self.config.always_on_top,
+                submenu_id: None,
+                separator_before: true,
+            },
+            MenuItem {
+                label: if is_en { "Hide Pet" } else { "隐藏桌宠" }.to_string(),
+                cmd: Some(CMD_HIDE),
+                checked: false,
+                submenu_id: None,
+                separator_before: false,
+            },
+        ];
+
+        let cmd = show_styled_popup_menu(
+            hwnd,
+            pt,
+            self.is_light_theme,
+            root_items,
+            vec![pet_items, state_items],
+        );
+
+        if cmd == 0 {
+            return;
+        }
+        if cmd == CMD_HIDE {
+            self.config.visible = false;
+            save_config(&self.config);
+            unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                self.render_if_needed(hwnd, false);
-            } else if cmd == CMD_RESCAN {
-                self.pets = discover_pets();
-                self.pets_dirty = true;
-                self.render_if_needed(hwnd, false);
-            } else if cmd == CMD_TOGGLE_TOPMOST {
-                self.config.always_on_top = !self.config.always_on_top;
-                save_config(&self.config);
+            }
+            self.render_if_needed(hwnd, false);
+        } else if cmd == CMD_RESCAN {
+            self.pets = discover_pets();
+            self.pets_dirty = true;
+            self.render_if_needed(hwnd, false);
+        } else if cmd == CMD_TOGGLE_TOPMOST {
+            self.config.always_on_top = !self.config.always_on_top;
+            save_config(&self.config);
+            unsafe {
                 let insert_after = if self.config.always_on_top {
                     HWND_TOPMOST
                 } else {
@@ -1347,21 +1338,525 @@ impl WindowApp {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
-            } else if cmd >= CMD_SCALE_BASE && cmd < CMD_SCALE_BASE + SCALE_PRESETS.len() as u32 {
-                let scale = SCALE_PRESETS[(cmd - CMD_SCALE_BASE) as usize].0;
-                let pet_id = self.sheet.info.id.clone();
-                self.reload_pet(hwnd, &pet_id, scale);
-            } else if cmd >= CMD_TEST_BASE && cmd < CMD_TEST_BASE + TEST_STATES.len() as u32 {
-                let st = TEST_STATES[(cmd - CMD_TEST_BASE) as usize].0;
-                let now = self.now_ms();
-                self.fsm.force_state(st, now);
-                self.render_if_needed(hwnd, true);
-            } else if cmd >= CMD_PET_BASE && cmd < CMD_PET_BASE + self.pets.len() as u32 {
-                let pet_id = self.pets[(cmd - CMD_PET_BASE) as usize].id.clone();
-                let scale = self.config.scale;
-                self.reload_pet(hwnd, &pet_id, scale);
+            }
+        } else if cmd >= CMD_TEST_BASE && cmd < CMD_TEST_BASE + TEST_STATES.len() as u32 {
+            let st = TEST_STATES[(cmd - CMD_TEST_BASE) as usize].0;
+            let now = self.now_ms();
+            self.fsm.force_state(st, now);
+            self.render_if_needed(hwnd, true);
+        } else if cmd >= CMD_PET_BASE && cmd < CMD_PET_BASE + self.pets.len() as u32 {
+            let pet_id = self.pets[(cmd - CMD_PET_BASE) as usize].id.clone();
+            let scale = self.config.scale;
+            self.reload_pet(hwnd, &pet_id, scale);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MenuItem {
+    label: String,
+    cmd: Option<u32>,
+    checked: bool,
+    submenu_id: Option<usize>,
+    separator_before: bool,
+}
+
+struct PopupPanel {
+    hwnd: HWND,
+    items: Vec<MenuItem>,
+    rects: Vec<RECT>,
+    width: i32,
+    height: i32,
+    hovered: Option<usize>,
+}
+
+struct PopupSession {
+    is_light: bool,
+    root: PopupPanel,
+    submenus: Vec<Vec<MenuItem>>,
+    active_sub: Option<(usize, PopupPanel)>,
+    selected_cmd: u32,
+    closed: bool,
+}
+
+const MENU_PAD_OUTER: i32 = 8; // 留给柔和投影的透明边距
+const MENU_PAD_Y: i32 = 6;
+const MENU_ROW_H: i32 = 30;
+const MENU_SEP_H: i32 = 7;
+
+fn compute_menu_layout(items: &[MenuItem], width: i32) -> (Vec<RECT>, i32) {
+    let mut rects = Vec::with_capacity(items.len());
+    let mut y = MENU_PAD_OUTER + MENU_PAD_Y;
+    for item in items {
+        if item.separator_before {
+            y += MENU_SEP_H;
+        }
+        rects.push(RECT {
+            left: MENU_PAD_OUTER + 5,
+            top: y,
+            right: width - MENU_PAD_OUTER - 5,
+            bottom: y + MENU_ROW_H,
+        });
+        y += MENU_ROW_H;
+    }
+    (rects, y + MENU_PAD_Y + MENU_PAD_OUTER)
+}
+
+fn render_menu_panel(panel: &PopupPanel, is_light: bool) {
+    let Ok(surf) = GdiSurface::new(panel.width as u32, panel.height as u32) else {
+        return;
+    };
+    let w = panel.width;
+    let h = panel.height;
+    let card_l = MENU_PAD_OUTER as f32;
+    let card_t = MENU_PAD_OUTER as f32;
+    let card_r = (w - MENU_PAD_OUTER) as f32;
+    let card_b = (h - MENU_PAD_OUTER) as f32;
+    let radius = 10.0f32;
+
+    let (bg, border, hover_bg, text_col, sep_col) = if is_light {
+        (
+            (255u8, 255u8, 255u8),
+            (228u8, 228u8, 232u8),
+            (241u8, 243u8, 246u8),
+            COLORREF(0x001B_1818),
+            (234u8, 234u8, 238u8),
+        )
+    } else {
+        (
+            (30u8, 30u8, 34u8),
+            (58u8, 58u8, 66u8),
+            (46u8, 46u8, 52u8),
+            COLORREF(0x00EF_ECEC),
+            (52u8, 52u8, 58u8),
+        )
+    };
+    let accent = (59u8, 130u8, 246u8);
+
+    unsafe {
+        std::ptr::write_bytes(surf.bits, 0, (w * h * 4) as usize);
+
+        // 1. 柔和投影
+        for y in 0..h {
+            for x in 0..w {
+                let d = sd_rounded_box(
+                    x as f32 + 0.5,
+                    y as f32 - 1.5,
+                    card_l,
+                    card_t,
+                    card_r,
+                    card_b,
+                    radius,
+                );
+                if d < 6.0 {
+                    let t = ((6.0 - d.max(0.0)) / 6.0).clamp(0.0, 1.0);
+                    let a = (t * t * if is_light { 30.0 } else { 78.0 }) as u8;
+                    if a > 0 {
+                        blend_premul(surf.bits, w, x, y, 0, 0, 0, a);
+                    }
+                }
             }
         }
+
+        // 2. 卡片底板 + 1px 细边框
+        for y in (MENU_PAD_OUTER - 1).max(0)..(h - MENU_PAD_OUTER + 2).min(h) {
+            for x in (MENU_PAD_OUTER - 1).max(0)..(w - MENU_PAD_OUTER + 2).min(w) {
+                let d = sd_rounded_box(
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    card_l,
+                    card_t,
+                    card_r,
+                    card_b,
+                    radius,
+                );
+                if d <= 0.5 {
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let (r, g, b) = if d > -1.0 { border } else { bg };
+                    blend_premul(surf.bits, w, x, y, r, g, b, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+
+        // 3. 悬停高亮圆角条 + 分割线 + 选中蓝色圆点
+        for (idx, item) in panel.items.iter().enumerate() {
+            let r = panel.rects[idx];
+            if item.separator_before {
+                let sy = r.top - 4;
+                for x in (MENU_PAD_OUTER + 10)..(w - MENU_PAD_OUTER - 10) {
+                    put_premul(surf.bits, w, x, sy, sep_col.0, sep_col.1, sep_col.2, 255);
+                }
+            }
+            if panel.hovered == Some(idx) {
+                for y in r.top..r.bottom {
+                    for x in r.left..r.right {
+                        let d = sd_rounded_box(
+                            x as f32 + 0.5,
+                            y as f32 + 0.5,
+                            r.left as f32,
+                            r.top as f32,
+                            r.right as f32,
+                            r.bottom as f32,
+                            6.0,
+                        );
+                        if d <= 0.5 {
+                            let cov = (0.5 - d).clamp(0.0, 1.0);
+                            blend_premul(
+                                surf.bits,
+                                w,
+                                x,
+                                y,
+                                hover_bg.0,
+                                hover_bg.1,
+                                hover_bg.2,
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+            if item.checked {
+                let dcx = (r.left + 11) as f32;
+                let dcy = ((r.top + r.bottom) / 2) as f32;
+                for y in (r.top + 6)..(r.bottom - 6) {
+                    for x in (r.left + 5)..(r.left + 18) {
+                        let dx = x as f32 + 0.5 - dcx;
+                        let dy = y as f32 + 0.5 - dcy;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        if dist <= 3.5 {
+                            let cov = (3.5 - dist).clamp(0.0, 1.0);
+                            blend_premul(
+                                surf.bits,
+                                w,
+                                x,
+                                y,
+                                accent.0,
+                                accent.1,
+                                accent.2,
+                                (cov * 255.0).round() as u8,
+                            );
+                        }
+                    }
+                }
+            }
+            if item.submenu_id.is_some() {
+                // 右侧小箭头 ›
+                let ax = (r.right - 12) as f32;
+                let ay = ((r.top + r.bottom) / 2) as f32;
+                for y in (r.top + 8)..(r.bottom - 8) {
+                    for x in (r.right - 17)..(r.right - 7) {
+                        let fx = x as f32 + 0.5;
+                        let fy = y as f32 + 0.5;
+                        let d = dist_segment(fx, fy, ax - 2.0, ay - 3.5, ax + 1.5, ay)
+                            .min(dist_segment(fx, fy, ax + 1.5, ay, ax - 2.0, ay + 3.5));
+                        if d <= 0.9 {
+                            let cov = (0.9 - d).clamp(0.0, 1.0);
+                            let mut c = if is_light { 110u8 } else { 170u8 };
+                            if panel.hovered == Some(idx) {
+                                c = if is_light { 40 } else { 230 };
+                            }
+                            blend_premul(surf.bits, w, x, y, c, c, c, (cov * 255.0).round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 绘制文字并修复卡片内部 alpha
+        let old_font = SelectObject(surf.hdc, surf.font_status);
+        SetBkMode(surf.hdc, TRANSPARENT);
+        SetTextColor(surf.hdc, text_col);
+        for (idx, item) in panel.items.iter().enumerate() {
+            let r = panel.rects[idx];
+            let mut wtext: Vec<u16> = item.label.encode_utf16().collect();
+            let mut tr = RECT {
+                left: r.left + 21,
+                top: r.top,
+                right: r.right - if item.submenu_id.is_some() { 18 } else { 8 },
+                bottom: r.bottom,
+            };
+            DrawTextW(
+                surf.hdc,
+                &mut wtext,
+                &mut tr,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+        SelectObject(surf.hdc, old_font);
+        fix_pill_text_alpha_rounded(
+            surf.bits,
+            w,
+            h,
+            MENU_PAD_OUTER,
+            MENU_PAD_OUTER,
+            w - MENU_PAD_OUTER * 2,
+            h - MENU_PAD_OUTER * 2,
+        );
+
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(panel.hwnd, &mut rc);
+        let pt_dst = POINT { x: rc.left, y: rc.top };
+        let size = SIZE { cx: w, cy: h };
+        let pt_src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            panel.hwnd,
+            HDC::default(),
+            Some(&pt_dst),
+            Some(&size),
+            surf.hdc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+    }
+}
+
+fn show_styled_popup_menu(
+    owner: HWND,
+    cursor: POINT,
+    is_light: bool,
+    root_items: Vec<MenuItem>,
+    submenus: Vec<Vec<MenuItem>>,
+) -> u32 {
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return 0;
+        };
+        let class_name = w!("AgyMiniPetPopupMenu");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(popup_menu_wnd_proc),
+            hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let root_w = 136i32;
+        let (rects, root_h) = compute_menu_layout(&root_items, root_w);
+        let (rx, ry) = clamp_popup_pos(cursor.x, cursor.y - root_h + MENU_PAD_OUTER, root_w, root_h);
+
+        let Ok(root_hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_name,
+            w!(""),
+            WS_POPUP | WS_VISIBLE,
+            rx,
+            ry,
+            root_w,
+            root_h,
+            owner,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return 0;
+        };
+
+        let mut session = Box::new(PopupSession {
+            is_light,
+            root: PopupPanel {
+                hwnd: root_hwnd,
+                items: root_items,
+                rects,
+                width: root_w,
+                height: root_h,
+                hovered: None,
+            },
+            submenus,
+            active_sub: None,
+            selected_cmd: 0,
+            closed: false,
+        });
+        let session_ptr = &mut *session as *mut PopupSession;
+        SetWindowLongPtrW(root_hwnd, GWLP_USERDATA, session_ptr as isize);
+        render_menu_panel(&session.root, is_light);
+        let _ = SetForegroundWindow(root_hwnd);
+
+        let mut msg = MSG::default();
+        while !session.closed && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        if let Some((_, sub)) = session.active_sub.take() {
+            let _ = DestroyWindow(sub.hwnd);
+        }
+        let _ = DestroyWindow(root_hwnd);
+        session.selected_cmd
+    }
+}
+
+fn clamp_popup_pos(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let mut work = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return (x, y);
+    }
+    (
+        x.clamp(work.left, (work.right - w).max(work.left)),
+        y.clamp(work.top, (work.bottom - h).max(work.top)),
+    )
+}
+
+fn hit_test_panel(panel: &PopupPanel, screen_pt: POINT) -> Option<usize> {
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(panel.hwnd, &mut rc).is_err() {
+            return None;
+        }
+    }
+    let lx = screen_pt.x - rc.left;
+    let ly = screen_pt.y - rc.top;
+    panel
+        .rects
+        .iter()
+        .position(|r| lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom)
+}
+
+unsafe extern "system" fn popup_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PopupSession;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let session = &mut *ptr;
+
+    match msg {
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
+            let other = HWND(lparam.0 as *mut c_void);
+            let is_own = other == session.root.hwnd
+                || session
+                    .active_sub
+                    .as_ref()
+                    .is_some_and(|(_, s)| s.hwnd == other);
+            if !is_own {
+                session.closed = true;
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wparam.0 == 0x1B => {
+            session.closed = true;
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if hwnd == session.root.hwnd {
+                let hit = hit_test_panel(&session.root, pt);
+                if hit != session.root.hovered {
+                    session.root.hovered = hit;
+                    render_menu_panel(&session.root, session.is_light);
+                }
+                if let Some(idx) = hit {
+                    if let Some(sub_id) = session.root.items[idx].submenu_id {
+                        let need_open = session
+                            .active_sub
+                            .as_ref()
+                            .is_none_or(|(cur, _)| *cur != sub_id);
+                        if need_open {
+                            if let Some((_, old)) = session.active_sub.take() {
+                                let _ = DestroyWindow(old.hwnd);
+                            }
+                            if let Some(items) = session.submenus.get(sub_id).cloned() {
+                                let sub_w = if sub_id == 0 { 164 } else { 132 };
+                                let (rects, sub_h) = compute_menu_layout(&items, sub_w);
+                                let mut root_rc = RECT::default();
+                                let _ = GetWindowRect(session.root.hwnd, &mut root_rc);
+                                let row_r = session.root.rects[idx];
+                                let pref_x = root_rc.right - MENU_PAD_OUTER + 2;
+                                let pref_y = root_rc.top + row_r.top - MENU_PAD_OUTER - MENU_PAD_Y;
+                                let (mut sx, sy) = clamp_popup_pos(pref_x, pref_y, sub_w, sub_h);
+                                if sx < root_rc.right - MENU_PAD_OUTER {
+                                    sx = (root_rc.left - sub_w + MENU_PAD_OUTER - 2).max(0);
+                                }
+                                if let Ok(hinstance) = GetModuleHandleW(None) {
+                                    if let Ok(sub_hwnd) = CreateWindowExW(
+                                        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                                        w!("AgyMiniPetPopupMenu"),
+                                        w!(""),
+                                        WS_POPUP | WS_VISIBLE,
+                                        sx,
+                                        sy,
+                                        sub_w,
+                                        sub_h,
+                                        session.root.hwnd,
+                                        None,
+                                        hinstance,
+                                        None,
+                                    ) {
+                                        SetWindowLongPtrW(sub_hwnd, GWLP_USERDATA, ptr as isize);
+                                        let sub = PopupPanel {
+                                            hwnd: sub_hwnd,
+                                            items,
+                                            rects,
+                                            width: sub_w,
+                                            height: sub_h,
+                                            hovered: None,
+                                        };
+                                        render_menu_panel(&sub, session.is_light);
+                                        session.active_sub = Some((sub_id, sub));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some((_, old)) = session.active_sub.take() {
+                        let _ = DestroyWindow(old.hwnd);
+                    }
+                }
+            } else if let Some((_, ref mut sub)) = session.active_sub {
+                if hwnd == sub.hwnd {
+                    let hit = hit_test_panel(sub, pt);
+                    if hit != sub.hovered {
+                        sub.hovered = hit;
+                        render_menu_panel(sub, session.is_light);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            if hwnd == session.root.hwnd {
+                if let Some(idx) = hit_test_panel(&session.root, pt) {
+                    if let Some(cmd) = session.root.items[idx].cmd {
+                        session.selected_cmd = cmd;
+                        session.closed = true;
+                    }
+                }
+            } else if let Some((_, ref sub)) = session.active_sub {
+                if hwnd == sub.hwnd {
+                    if let Some(idx) = hit_test_panel(sub, pt) {
+                        if let Some(cmd) = sub.items[idx].cmd {
+                            session.selected_cmd = cmd;
+                            session.closed = true;
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 

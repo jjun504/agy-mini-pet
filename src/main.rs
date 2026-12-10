@@ -67,6 +67,8 @@ fn main() {
         show_bubble: cfg.show_bubble,
         visible: cfg.visible,
         always_on_top: cfg.always_on_top,
+        language: cfg.language.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         active_state: PetStateId::Idle,
         status_text: None,
         last_hook_event: None,

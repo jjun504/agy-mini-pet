@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub always_on_top: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_pet_id() -> String {
@@ -43,6 +45,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_language() -> String {
+    "zh".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -54,6 +60,7 @@ impl Default for AppConfig {
             show_bubble: true,
             always_on_top: true,
             visible: true,
+            language: default_language(),
         }
     }
 }
