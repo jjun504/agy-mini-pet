@@ -107,7 +107,9 @@ fn main() {
                     if let Some((resolved_id, name, run_state)) =
                         fetch_session_info(addr, csrf, conv_id.as_deref())
                     {
-                        let active_sub = has_running_subagent(addr, csrf, &resolved_id);
+                        let tail_now = inspect_transcript_tail(&resolved_id);
+                        let active_sub = tail_now.has_active_subagent
+                            || has_running_subagent(addr, csrf, &resolved_id);
                         if active_sub != last_subagent_active {
                             last_subagent_active = active_sub;
                             let _ = event_tx.send(RuntimeEvent {
@@ -199,7 +201,7 @@ fn main() {
                                         ls_address: None,
                                         csrf_token: None,
                                         prompt: None,
-                                        has_active_subagent: Some(active_sub),
+                                        has_active_subagent: Some(active_sub || tail.has_active_subagent),
                                         is_daemon: Some(false),
                                         background_task: if tail.has_active_non_daemon_bg {
                                             Some(true)
@@ -297,9 +299,14 @@ fn main() {
                             let tail = inspect_transcript_tail(cid);
                             if tail.turn_canceled {
                                 event.kind = "session.interrupted".to_string();
-                            } else if tail.has_active_non_daemon_bg {
-                                event.background_task = Some(true);
-                                event.is_daemon = Some(false);
+                            } else {
+                                if tail.has_active_subagent {
+                                    event.has_active_subagent = Some(true);
+                                }
+                                if tail.has_active_non_daemon_bg {
+                                    event.background_task = Some(true);
+                                    event.is_daemon = Some(false);
+                                }
                             }
                         }
                     }
@@ -373,9 +380,10 @@ unsafe fn terminate_other_pet_instances() {
 struct TranscriptTailInfo {
     turn_canceled: bool,
     has_active_non_daemon_bg: bool,
+    has_active_subagent: bool,
 }
 
-/// 读取当前会话 transcript.jsonl 尾部（最后 48KB），精确判断本轮是否被 CANCELED 以及是否有未结束的非 Daemon 后台任务
+/// 读取当前会话 transcript.jsonl 尾部（最后 48KB），精确判断本轮是否被 CANCELED、是否有未结束的非 Daemon 后台任务及 Subagent
 fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
     if conv_id.trim().is_empty() {
         return TranscriptTailInfo::default();
@@ -404,6 +412,7 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
     }
 
     let mut active_non_daemon: HashSet<String> = HashSet::new();
+    let mut active_subagents: HashSet<String> = HashSet::new();
     let mut last_planner_is_daemon = false;
     let mut turn_canceled = false;
     let mut turn_finished_normally = true;
@@ -414,9 +423,10 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
             turn_finished_normally = false;
         }
         if line.contains("\"type\":\"PLANNER_RESPONSE\"") {
-            // 如果该 PLANNER_RESPONSE 中调用 run_command 且带 IsDaemon:true，则标记紧随其后的后台任务为 Daemon
-            last_planner_is_daemon =
-                line.contains("\\\"IsDaemon\\\":true") || line.contains("\"IsDaemon\":true");
+            // transcript.jsonl 中 args 布尔值可能被序列化为 "IsDaemon":"true" 或 "IsDaemon":true
+            last_planner_is_daemon = line.contains("\"IsDaemon\":\"true\"")
+                || line.contains("\\\"IsDaemon\\\":true")
+                || line.contains("\"IsDaemon\":true");
             if line.contains("\"status\":\"DONE\"") {
                 if line.contains("\"tool_calls\"") {
                     turn_finished_normally = false;
@@ -434,7 +444,7 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
             turn_finished_normally = false;
         }
 
-        // 仅从真实工具步骤 (type: GENERIC) 中提取后台任务 ID，避免误匹配正文文本
+        // 仅从真实工具步骤 (type: GENERIC) 中提取后台任务 ID 与 Subagent ID
         if line.contains("\"type\":\"GENERIC\"") {
             if let Some(pos) = line.find("Tool is running as a background task with task id: ") {
                 let rest =
@@ -448,11 +458,34 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
                 }
                 last_planner_is_daemon = false;
             }
+            if line.contains("Created the following subagent:") {
+                if let Some(pos) = line.find("conversationId\\\": \\\"") {
+                    let rest = &line[pos + "conversationId\\\": \\\"".len()..];
+                    let sub_id: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    if sub_id.len() >= 16 {
+                        active_subagents.insert(sub_id);
+                    }
+                }
+            }
         }
 
         if line.contains("\"type\":\"SYSTEM_MESSAGE\"") {
             if line.contains("All your subagents and background tasks have been stopped") {
                 active_non_daemon.clear();
+                active_subagents.clear();
+            }
+            if let Some(pos) = line.find("sender=") {
+                let rest = &line[pos + "sender=".len()..];
+                let sender_id: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                if !sender_id.is_empty() {
+                    active_subagents.remove(&sender_id);
+                }
             }
             if let Some(pos) = line.find("Task id \\\"") {
                 let rest = &line[pos + "Task id \\\"".len()..];
@@ -473,6 +506,7 @@ fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
     TranscriptTailInfo {
         turn_canceled: turn_canceled || !turn_finished_normally,
         has_active_non_daemon_bg: !active_non_daemon.is_empty(),
+        has_active_subagent: !active_subagents.is_empty(),
     }
 }
 
