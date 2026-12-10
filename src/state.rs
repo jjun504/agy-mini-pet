@@ -85,6 +85,46 @@ impl PetStateId {
             (t / step_ms) as u32
         }
     }
+
+    /// 计算距离下一帧切换还剩多少毫秒，用于动态调整 Win32 定时器
+    pub fn next_frame_delay_ms(self, elapsed_ms: u64, idle_speed: f32) -> u32 {
+        if self == Self::Idle {
+            let speed = idle_speed.clamp(0.1, 2.0) as f64;
+            let total_ms: u64 = IDLE_FRAMES
+                .iter()
+                .map(|f| ((f.duration_ms as f64 / speed).round() as u64).max(80))
+                .sum();
+            let mut t = elapsed_ms % total_ms.max(1);
+            for f in IDLE_FRAMES {
+                let d = ((f.duration_ms as f64 / speed).round() as u64).max(80);
+                if t < d {
+                    return (d - t).clamp(50, 2000) as u32;
+                }
+                t -= d;
+            }
+            return 500;
+        }
+
+        let (frames, step_ms, final_ms): (u32, u64, u64) = match self {
+            Self::RunningRight | Self::RunningLeft => (8, 120, 220),
+            Self::Waving => (4, 140, 280),
+            Self::Jumping => (5, 175, 350),
+            Self::Failed => (8, 140, 240),
+            Self::Waiting => (6, 150, 260),
+            Self::Running => (6, 120, 220),
+            Self::Review => (6, 150, 280),
+            Self::Idle => (6, 800, 1200),
+        };
+        let total_ms = step_ms * (frames as u64 - 1) + final_ms;
+        let t = elapsed_ms % total_ms.max(1);
+        let prefix = step_ms * (frames as u64 - 1);
+        let remain = if t >= prefix {
+            total_ms.saturating_sub(t)
+        } else {
+            step_ms.saturating_sub(t % step_ms)
+        };
+        remain.clamp(40, 2000) as u32
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,6 +414,19 @@ impl PetStateMachine {
         let elapsed = now_ms.saturating_sub(self.active_since_ms);
         let col = self.active_state.sample_col(elapsed, self.idle_speed);
         (self.active_state, self.active_state.row(), col)
+    }
+
+    /// 返回距离下一次状态过期或精灵帧切换的毫秒数
+    pub fn next_tick_delay_ms(&self, now_ms: u64) -> u32 {
+        let elapsed = now_ms.saturating_sub(self.active_since_ms);
+        let mut delay = self.active_state.next_frame_delay_ms(elapsed, self.idle_speed) as u64;
+        if let Some((_, until)) = self.input_state {
+            delay = delay.min(until.saturating_sub(now_ms).max(33));
+        }
+        if let Some(until) = self.agent_idle_after_ms {
+            delay = delay.min(until.saturating_sub(now_ms).max(33));
+        }
+        delay.clamp(33, 2000) as u32
     }
 
     fn recompute(&mut self, now_ms: u64) {

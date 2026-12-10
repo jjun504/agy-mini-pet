@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::AtomicIsize;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -73,6 +74,7 @@ pub fn start_sidecar_http(
     token: Option<String>,
     status: Arc<Mutex<SharedStatus>>,
     cmd_tx: Sender<UiCommand>,
+    ui_hwnd: Arc<AtomicIsize>,
 ) {
     let thumb_cache: ThumbCache = Arc::new(Mutex::new(HashMap::new()));
     thread::spawn(move || {
@@ -87,8 +89,16 @@ pub fn start_sidecar_http(
             let status = Arc::clone(&status);
             let cmd_tx = cmd_tx.clone();
             let thumb_cache = Arc::clone(&thumb_cache);
+            let ui_hwnd = Arc::clone(&ui_hwnd);
             thread::spawn(move || {
-                handle_connection(stream, token.as_deref(), &status, &cmd_tx, &thumb_cache);
+                handle_connection(
+                    stream,
+                    token.as_deref(),
+                    &status,
+                    &cmd_tx,
+                    &thumb_cache,
+                    &ui_hwnd,
+                );
             });
         }
     });
@@ -100,6 +110,7 @@ fn handle_connection(
     status: &Arc<Mutex<SharedStatus>>,
     cmd_tx: &Sender<UiCommand>,
     thumb_cache: &ThumbCache,
+    ui_hwnd: &AtomicIsize,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap_or_else(|_| stream.try_clone().unwrap()));
     let mut request_line = String::new();
@@ -295,7 +306,8 @@ fn handle_connection(
                         }
                     };
                     let _ = cmd_tx.send(cmd);
-                    thread::sleep(std::time::Duration::from_millis(60));
+                    crate::win32_ui::wake_ui_window(ui_hwnd);
+                    thread::sleep(std::time::Duration::from_millis(25));
                     let body = status
                         .lock()
                         .ok()
@@ -692,8 +704,34 @@ document.getElementById('btnRescan').onclick = () => {
   api('/api/action', { action: 'rescanPets' }).then(render).catch(() => {});
 };
 
-api('/api/state').then(render).catch(() => {});
-setInterval(() => api('/api/state').then(render).catch(() => {}), 2000);
+let pollTimer = null;
+function refreshState() {
+  api('/api/state').then(render).catch(() => {});
+}
+function startPolling() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refreshState();
+  }, 5000);
+}
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    refreshState();
+    startPolling();
+  }
+});
+if (!document.hidden) {
+  refreshState();
+  startPolling();
+}
 </script>
 </body>
 </html>

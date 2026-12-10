@@ -3,17 +3,34 @@ use std::io::{self, Read, Write};
 use std::net::UdpSocket;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use windows::core::w;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 
 const UDP_ADDR: &str = "127.0.0.1:47891";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+fn is_pet_running() -> bool {
+    unsafe {
+        if let Ok(handle) = OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            w!("Local\\AgyMiniPetSingleInstanceMutex"),
+        ) {
+            let _ = CloseHandle(handle);
+            return true;
+        }
+    }
+    false
+}
 
 fn main() {
     let kind = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "tool.before".to_string());
 
-    if kind.eq_ignore_ascii_case("session.start") {
+    if kind.eq_ignore_ascii_case("session.start") && !is_pet_running() {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let pet_exe = dir.join("agy-mini-pet.exe");

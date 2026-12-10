@@ -3,6 +3,7 @@ use crate::pet::{discover_pets, load_pet_sheet, DiscoveredPet, LoadedPetSheet};
 use crate::sidecar::{PetItemView, SharedStatus, UiCommand};
 use crate::state::{DragDir, PetStateId, PetStateMachine, RuntimeEvent};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -24,27 +25,39 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_HAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, GWL_EXSTYLE, GWLP_USERDATA, GW_OWNER,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_HAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_WAKE: u32 = WM_APP + 1;
 
 const TIMER_ID: usize = 1;
-const FRAME_TICK_MS: u32 = 33;
+
+pub fn wake_ui_window(ui_hwnd: &AtomicIsize) {
+    let raw = ui_hwnd.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut c_void), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 const BUBBLE_SLOT: u32 = 70; // 上下各预留气泡槽位（默认放下方，贴近屏幕底部时自动翻到头顶）
 const MIN_WIN_WIDTH: u32 = 268; // 对齐 Codex Mini Pet 宽胶囊卡片宽度
 
@@ -74,6 +87,103 @@ const TEST_STATES: &[(PetStateId, &str)] = &[
     (PetStateId::Failed, "出错 (Failed)"),
 ];
 
+#[derive(Clone, PartialEq, Eq)]
+struct BubbleKey {
+    title: String,
+    status: String,
+    state: PetStateId,
+    place_above: bool,
+    hover_close: bool,
+    is_light: bool,
+    pet_h: u32,
+}
+
+impl BubbleKey {
+    fn matches(
+        &self,
+        title: &str,
+        status: &str,
+        state: PetStateId,
+        place_above: bool,
+        hover_close: bool,
+        is_light: bool,
+        pet_h: u32,
+    ) -> bool {
+        self.state == state
+            && self.place_above == place_above
+            && self.hover_close == hover_close
+            && self.is_light == is_light
+            && self.pet_h == pet_h
+            && self.title == title
+            && self.status == status
+    }
+}
+
+struct CachedBubble {
+    key: BubbleKey,
+    y_start: u32,
+    bgra: Vec<u8>,
+    card_rect: RECT,
+    close_rect: RECT,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RenderKey {
+    row: u32,
+    col: u32,
+    has_bubble: bool,
+    title: String,
+    status: String,
+    state: PetStateId,
+    place_above: bool,
+    hover_close: bool,
+    is_light: bool,
+}
+
+impl RenderKey {
+    fn matches(
+        &self,
+        row: u32,
+        col: u32,
+        bubble: Option<(&str, &str)>,
+        state: PetStateId,
+        place_above: bool,
+        hover_close: bool,
+        is_light: bool,
+    ) -> bool {
+        if self.row != row || self.col != col {
+            return false;
+        }
+        match bubble {
+            Some((t, s)) => {
+                self.has_bubble
+                    && self.state == state
+                    && self.place_above == place_above
+                    && self.hover_close == hover_close
+                    && self.is_light == is_light
+                    && self.title == t
+                    && self.status == s
+            }
+            None => !self.has_bubble,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StatusKey {
+    selected_pet: String,
+    scale_bits: u32,
+    idle_speed_bits: u32,
+    show_bubble: bool,
+    visible: bool,
+    always_on_top: bool,
+    active_state: PetStateId,
+    status_text: Option<String>,
+    last_hook_event: Option<String>,
+    win_x: i32,
+    win_y: i32,
+}
+
 struct GdiSurface {
     hdc: HDC,
     hbmp: HBITMAP,
@@ -83,6 +193,7 @@ struct GdiSurface {
     bits: *mut u8,
     width: u32,
     height: u32,
+    cached_bubble: Option<CachedBubble>,
 }
 
 impl GdiSurface {
@@ -149,12 +260,13 @@ impl GdiSurface {
                 bits: bits as *mut u8,
                 width,
                 height,
+                cached_bubble: None,
             })
         }
     }
 
     fn blit_frame_with_bubble(
-        &self,
+        &mut self,
         hwnd: HWND,
         x: i32,
         y: i32,
@@ -165,6 +277,7 @@ impl GdiSurface {
         bubble_state: PetStateId,
         place_above: bool,
         hover_close: bool,
+        is_light: bool,
     ) -> Option<(RECT, RECT)> {
         let pet_bytes = (pet_w * pet_h * 4) as usize;
         if pet_bgra.len() != pet_bytes || self.bits.is_null() {
@@ -192,164 +305,217 @@ impl GdiSurface {
                 );
             }
 
-            // 2. Codex Mini Pet 风格大圆角全胶囊双行气泡（默认下方，贴近屏底自动翻到头顶）
+            // 2. Codex Mini Pet 风格大圆角全胶囊双行气泡（优先命中预渲染位图缓存，避免每帧重算 SDF/GDI）
             if let Some((title, status)) = bubble {
-                let is_light = is_windows_light_theme();
-                let mut wtitle: Vec<u16> = title.encode_utf16().collect();
-                let mut wstatus: Vec<u16> = status.encode_utf16().collect();
+                if let Some(ref cached) = self.cached_bubble {
+                    if cached.key.matches(
+                        title,
+                        status,
+                        bubble_state,
+                        place_above,
+                        hover_close,
+                        is_light,
+                        pet_h,
+                    ) {
+                        let dst_off = cached.y_start as usize * stride;
+                        std::ptr::copy_nonoverlapping(
+                            cached.bgra.as_ptr(),
+                            self.bits.add(dst_off),
+                            cached.bgra.len(),
+                        );
+                        rects = Some((cached.card_rect, cached.close_rect));
+                    }
+                }
 
-                let is_done = bubble_state == PetStateId::Review;
-                let pad_l = 20i32;
-                let pad_r = 20i32;
-                let icon_space = if is_done { 22i32 } else { 14i32 };
-                let max_card_w = (self.width as i32 - 28).max(160);
-                let max_content_w = (max_card_w - pad_l - pad_r).max(80);
+                if rects.is_none() {
+                    let mut wtitle: Vec<u16> = title.encode_utf16().collect();
+                    let mut wstatus: Vec<u16> = status.encode_utf16().collect();
 
-                let old_font = SelectObject(self.hdc, self.font_title);
-                let mut m_title = RECT {
-                    left: 0,
-                    top: 0,
-                    right: max_content_w,
-                    bottom: 20,
-                };
-                DrawTextW(
-                    self.hdc,
-                    &mut wtitle,
-                    &mut m_title,
-                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                    let is_done = bubble_state == PetStateId::Review;
+                    let pad_l = 20i32;
+                    let pad_r = 20i32;
+                    let icon_space = if is_done { 22i32 } else { 14i32 };
+                    let max_card_w = (self.width as i32 - 28).max(160);
+                    let max_content_w = (max_card_w - pad_l - pad_r).max(80);
 
-                SelectObject(self.hdc, self.font_status);
-                let mut m_status = RECT {
-                    left: 0,
-                    top: 0,
-                    right: max_content_w,
-                    bottom: 18,
-                };
-                DrawTextW(
-                    self.hdc,
-                    &mut wstatus,
-                    &mut m_status,
-                    DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                    let old_font = SelectObject(self.hdc, self.font_title);
+                    let mut m_title = RECT {
+                        left: 0,
+                        top: 0,
+                        right: max_content_w,
+                        bottom: 20,
+                    };
+                    DrawTextW(
+                        self.hdc,
+                        &mut wtitle,
+                        &mut m_title,
+                        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
 
-                let title_w = (m_title.right - m_title.left).min(max_content_w - icon_space)
-                    + if is_done { icon_space } else { 0 };
-                let status_w = (m_status.right - m_status.left).min(max_content_w - icon_space)
-                    + if is_done { 0 } else { icon_space };
-                let card_w = (title_w.max(status_w) + pad_l + pad_r).clamp(156, max_card_w);
-                let card_h = 50i32;
-                let card_x = ((self.width as i32 - card_w) / 2).max(6);
-                let card_y = if place_above {
-                    (BUBBLE_SLOT as i32 - card_h - 6).max(4)
-                } else {
-                    (BUBBLE_SLOT as i32 + pet_h as i32 + 6).min(self.height as i32 - card_h - 6)
-                };
+                    SelectObject(self.hdc, self.font_status);
+                    let mut m_status = RECT {
+                        left: 0,
+                        top: 0,
+                        right: max_content_w,
+                        bottom: 18,
+                    };
+                    DrawTextW(
+                        self.hdc,
+                        &mut wstatus,
+                        &mut m_status,
+                        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
 
-                let dot_rgb: (u8, u8, u8) = match bubble_state {
-                    PetStateId::Running => (59, 130, 246),   // #3B82F6 蓝
-                    PetStateId::Review => (22, 163, 74),     // #16A34A 绿（已完成对勾）
-                    PetStateId::Waiting => (245, 158, 11),   // #F59E0B 琥珀
-                    PetStateId::Failed => (239, 68, 68),     // #EF4444 红
-                    _ => (160, 160, 170),                    // #A0A0AA 灰
-                };
-
-                draw_capsule_bubble_card(
-                    self.bits,
-                    self.width as i32,
-                    self.height as i32,
-                    card_x,
-                    card_y,
-                    card_w,
-                    card_h,
-                    is_light,
-                    dot_rgb,
-                    is_done,
-                );
-
-                SetBkMode(self.hdc, TRANSPARENT);
-                // 第一行：标题（已完成时左侧有绿色对勾徽章）
-                SelectObject(self.hdc, self.font_title);
-                SetTextColor(
-                    self.hdc,
-                    if is_light {
-                        COLORREF(0x001B_1818) // #18181B
+                    let title_w = (m_title.right - m_title.left).min(max_content_w - icon_space)
+                        + if is_done { icon_space } else { 0 };
+                    let status_w = (m_status.right - m_status.left).min(max_content_w - icon_space)
+                        + if is_done { 0 } else { icon_space };
+                    let card_w = (title_w.max(status_w) + pad_l + pad_r).clamp(156, max_card_w);
+                    let card_h = 50i32;
+                    let card_x = ((self.width as i32 - card_w) / 2).max(6);
+                    let card_y = if place_above {
+                        (BUBBLE_SLOT as i32 - card_h - 6).max(4)
                     } else {
-                        COLORREF(0x00F6_F4F4) // #F4F4F6
-                    },
-                );
-                let mut r_title = RECT {
-                    left: card_x + pad_l + if is_done { icon_space } else { 0 },
-                    top: card_y + 8,
-                    right: card_x + card_w - pad_r,
-                    bottom: card_y + 26,
-                };
-                DrawTextW(
-                    self.hdc,
-                    &mut wtitle,
-                    &mut r_title,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
+                        (BUBBLE_SLOT as i32 + pet_h as i32 + 6).min(self.height as i32 - card_h - 6)
+                    };
 
-                // 第二行：状态文案（非完成态左侧有状态圆点）
-                SelectObject(self.hdc, self.font_status);
-                SetTextColor(
-                    self.hdc,
-                    if is_light {
-                        COLORREF(0x007A_7171) // #71717A
+                    let dot_rgb: (u8, u8, u8) = match bubble_state {
+                        PetStateId::Running => (59, 130, 246),   // #3B82F6 蓝
+                        PetStateId::Review => (22, 163, 74),     // #16A34A 绿（已完成对勾）
+                        PetStateId::Waiting => (245, 158, 11),   // #F59E0B 琥珀
+                        PetStateId::Failed => (239, 68, 68),     // #EF4444 红
+                        _ => (160, 160, 170),                    // #A0A0AA 灰
+                    };
+
+                    draw_capsule_bubble_card(
+                        self.bits,
+                        self.width as i32,
+                        self.height as i32,
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                        is_light,
+                        dot_rgb,
+                        is_done,
+                    );
+
+                    SetBkMode(self.hdc, TRANSPARENT);
+                    // 第一行：标题（已完成时左侧有绿色对勾徽章）
+                    SelectObject(self.hdc, self.font_title);
+                    SetTextColor(
+                        self.hdc,
+                        if is_light {
+                            COLORREF(0x001B_1818) // #18181B
+                        } else {
+                            COLORREF(0x00F6_F4F4) // #F4F4F6
+                        },
+                    );
+                    let mut r_title = RECT {
+                        left: card_x + pad_l + if is_done { icon_space } else { 0 },
+                        top: card_y + 8,
+                        right: card_x + card_w - pad_r,
+                        bottom: card_y + 26,
+                    };
+                    DrawTextW(
+                        self.hdc,
+                        &mut wtitle,
+                        &mut r_title,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    // 第二行：状态文案（非完成态左侧有状态圆点）
+                    SelectObject(self.hdc, self.font_status);
+                    SetTextColor(
+                        self.hdc,
+                        if is_light {
+                            COLORREF(0x007A_7171) // #71717A
+                        } else {
+                            COLORREF(0x00AA_A1A1) // #A1A1AA
+                        },
+                    );
+                    let mut r_status = RECT {
+                        left: card_x + pad_l + if is_done { 0 } else { icon_space },
+                        top: card_y + 26,
+                        right: card_x + card_w - pad_r,
+                        bottom: card_y + 43,
+                    };
+                    DrawTextW(
+                        self.hdc,
+                        &mut wstatus,
+                        &mut r_status,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+
+                    fix_pill_text_alpha_rounded(
+                        self.bits,
+                        self.width as i32,
+                        self.height as i32,
+                        card_x,
+                        card_y,
+                        card_w,
+                        card_h,
+                    );
+                    SelectObject(self.hdc, old_font);
+
+                    // 气泡右上角边框外的独立圆形关闭按钮 (×)
+                    let close_cx = (card_x + card_w - 6).min(self.width as i32 - 11);
+                    let close_cy = (card_y + 9).max(10);
+                    draw_floating_close_button(
+                        self.bits,
+                        self.width as i32,
+                        self.height as i32,
+                        close_cx,
+                        close_cy,
+                        is_light,
+                        hover_close,
+                    );
+                    let card_rect = RECT {
+                        left: card_x,
+                        top: card_y,
+                        right: card_x + card_w,
+                        bottom: card_y + card_h,
+                    };
+                    let close_rect = RECT {
+                        left: close_cx - 10,
+                        top: close_cy - 10,
+                        right: close_cx + 10,
+                        bottom: close_cy + 10,
+                    };
+
+                    // 缓存气泡槽位整段像素，后续切帧直接 memcpy
+                    let (y_start, band_h) = if place_above {
+                        (0u32, BUBBLE_SLOT.min(self.height))
                     } else {
-                        COLORREF(0x00AA_A1A1) // #A1A1AA
-                    },
-                );
-                let mut r_status = RECT {
-                    left: card_x + pad_l + if is_done { 0 } else { icon_space },
-                    top: card_y + 26,
-                    right: card_x + card_w - pad_r,
-                    bottom: card_y + 43,
-                };
-                DrawTextW(
-                    self.hdc,
-                    &mut wstatus,
-                    &mut r_status,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-
-                fix_pill_text_alpha_rounded(
-                    self.bits,
-                    self.width as i32,
-                    self.height as i32,
-                    card_x,
-                    card_y,
-                    card_w,
-                    card_h,
-                );
-                SelectObject(self.hdc, old_font);
-
-                // 气泡右上角边框外的独立圆形关闭按钮 (×)
-                let close_cx = (card_x + card_w - 6).min(self.width as i32 - 11);
-                let close_cy = (card_y + 9).max(10);
-                draw_floating_close_button(
-                    self.bits,
-                    self.width as i32,
-                    self.height as i32,
-                    close_cx,
-                    close_cy,
-                    is_light,
-                    hover_close,
-                );
-                let card_rect = RECT {
-                    left: card_x,
-                    top: card_y,
-                    right: card_x + card_w,
-                    bottom: card_y + card_h,
-                };
-                let close_rect = RECT {
-                    left: close_cx - 10,
-                    top: close_cy - 10,
-                    right: close_cx + 10,
-                    bottom: close_cy + 10,
-                };
-                rects = Some((card_rect, close_rect));
+                        let start = (BUBBLE_SLOT + pet_h).min(self.height);
+                        (start, self.height.saturating_sub(start))
+                    };
+                    let band_bytes = band_h as usize * stride;
+                    if band_bytes > 0 {
+                        let mut bgra = vec![0u8; band_bytes];
+                        std::ptr::copy_nonoverlapping(
+                            self.bits.add(y_start as usize * stride),
+                            bgra.as_mut_ptr(),
+                            band_bytes,
+                        );
+                        self.cached_bubble = Some(CachedBubble {
+                            key: BubbleKey {
+                                title: title.to_string(),
+                                status: status.to_string(),
+                                state: bubble_state,
+                                place_above,
+                                hover_close,
+                                is_light,
+                                pet_h,
+                            },
+                            y_start,
+                            bgra,
+                            card_rect,
+                            close_rect,
+                        });
+                    }
+                    rects = Some((card_rect, close_rect));
+                }
             }
 
             let pt_dst = POINT { x, y };
@@ -702,7 +868,7 @@ struct WindowApp {
     cmd_rx: Receiver<UiCommand>,
     shared_status: Arc<Mutex<SharedStatus>>,
     started_at: Instant,
-    last_rendered: Option<(u32, u32, String)>,
+    last_rendered: Option<RenderKey>,
     last_hook_event: Option<String>,
     win_x: i32,
     win_y: i32,
@@ -717,11 +883,20 @@ struct WindowApp {
     last_cursor_x: i32,
     last_drag_dir: DragDir,
 
-    // Hover 状态（基于 GetCursorPos 轮询）
+    // Hover 状态（基于 WM_MOUSEMOVE + TrackMouseEvent(TME_LEAVE) 事件驱动）
     is_hovering: bool,
     is_hovering_close: bool,
+    tracking_mouse: bool,
     bubble_card_rect: Option<RECT>,
     bubble_close_rect: Option<RECT>,
+
+    // 低开销缓存：主题、工作区底边、状态脏检查、动态定时器状态
+    is_light_theme: bool,
+    work_area_bottom: Option<i32>,
+    pets_dirty: bool,
+    last_status_key: Option<StatusKey>,
+    timer_active: bool,
+    ui_hwnd: Arc<AtomicIsize>,
 }
 
 impl WindowApp {
@@ -729,7 +904,41 @@ impl WindowApp {
         self.started_at.elapsed().as_millis() as u64
     }
 
-    fn sync_status(&self, active_state: PetStateId) {
+    fn sync_status(&mut self, active_state: PetStateId) {
+        let status_text = self.fsm.status_text();
+        let scale_bits = self.config.scale.to_bits();
+        let idle_speed_bits = self.config.idle_speed.to_bits();
+        if !self.pets_dirty {
+            if let Some(ref prev) = self.last_status_key {
+                if prev.active_state == active_state
+                    && prev.win_x == self.win_x
+                    && prev.win_y == self.win_y
+                    && prev.scale_bits == scale_bits
+                    && prev.idle_speed_bits == idle_speed_bits
+                    && prev.show_bubble == self.config.show_bubble
+                    && prev.visible == self.config.visible
+                    && prev.always_on_top == self.config.always_on_top
+                    && prev.selected_pet == self.sheet.info.id
+                    && prev.status_text.as_deref() == status_text
+                    && prev.last_hook_event == self.last_hook_event
+                {
+                    return;
+                }
+            }
+        }
+        self.last_status_key = Some(StatusKey {
+            selected_pet: self.sheet.info.id.clone(),
+            scale_bits,
+            idle_speed_bits,
+            show_bubble: self.config.show_bubble,
+            visible: self.config.visible,
+            always_on_top: self.config.always_on_top,
+            active_state,
+            status_text: status_text.map(ToString::to_string),
+            last_hook_event: self.last_hook_event.clone(),
+            win_x: self.win_x,
+            win_y: self.win_y,
+        });
         if let Ok(mut s) = self.shared_status.lock() {
             s.selected_pet = self.sheet.info.id.clone();
             s.scale = self.config.scale;
@@ -738,22 +947,66 @@ impl WindowApp {
             s.visible = self.config.visible;
             s.always_on_top = self.config.always_on_top;
             s.active_state = active_state;
-            s.status_text = self.fsm.status_text().map(ToString::to_string);
+            s.status_text = status_text.map(ToString::to_string);
             s.last_hook_event = self.last_hook_event.clone();
             s.x = self.win_x;
             s.y = self.win_y;
-            s.pets = self
-                .pets
-                .iter()
-                .map(|p| PetItemView {
-                    id: p.id.clone(),
-                    display_name: p.display_name.clone(),
-                    frame_width: p.manifest.frame_width,
-                    frame_height: p.manifest.frame_height,
-                    grid_columns: p.manifest.grid_columns,
-                    grid_rows: p.manifest.resolved_grid_rows(),
-                })
-                .collect();
+            if self.pets_dirty {
+                s.pets = self
+                    .pets
+                    .iter()
+                    .map(|p| PetItemView {
+                        id: p.id.clone(),
+                        display_name: p.display_name.clone(),
+                        frame_width: p.manifest.frame_width,
+                        frame_height: p.manifest.frame_height,
+                        grid_columns: p.manifest.grid_columns,
+                        grid_rows: p.manifest.resolved_grid_rows(),
+                    })
+                    .collect();
+                self.pets_dirty = false;
+            }
+        }
+    }
+
+    fn update_hover_from_point(&mut self, pt: POINT, now: u64) -> bool {
+        if self.is_dragging || !self.config.visible {
+            let changed = self.is_hovering || self.is_hovering_close;
+            if self.is_hovering {
+                self.is_hovering = false;
+                self.fsm.set_hovering(false, now);
+            }
+            self.is_hovering_close = false;
+            return changed;
+        }
+        let pet_off_x = (self.surface.width.saturating_sub(self.sheet.frame_width) / 2) as i32;
+        let left = self.win_x + pet_off_x + 10;
+        let right = self.win_x + pet_off_x + self.sheet.frame_width as i32 - 10;
+        let top = self.win_y + BUBBLE_SLOT as i32 + 10;
+        let bottom = self.win_y + (self.sheet.frame_height + BUBBLE_SLOT) as i32 - 6;
+        let inside = pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
+        let close_hover = self.point_in_close_btn(pt);
+        let changed = inside != self.is_hovering || close_hover != self.is_hovering_close;
+        if inside != self.is_hovering {
+            self.is_hovering = inside;
+            self.fsm.set_hovering(inside, now);
+        }
+        self.is_hovering_close = close_hover;
+        changed
+    }
+
+    fn schedule_next_timer(&mut self, hwnd: HWND, now: u64) {
+        unsafe {
+            if !self.config.visible {
+                if self.timer_active {
+                    let _ = KillTimer(hwnd, TIMER_ID);
+                    self.timer_active = false;
+                }
+                return;
+            }
+            let delay_ms = self.fsm.next_tick_delay_ms(now);
+            let _ = SetTimer(hwnd, TIMER_ID, delay_ms, None);
+            self.timer_active = true;
         }
     }
 
@@ -842,6 +1095,7 @@ impl WindowApp {
                 }
                 UiCommand::RescanPets => {
                     self.pets = discover_pets();
+                    self.pets_dirty = true;
                 }
             }
         }
@@ -858,28 +1112,9 @@ impl WindowApp {
             self.fsm.apply_event(&ev, now);
         }
 
-        // 基于屏幕坐标轮询 Hover：悬停在桌宠身上时循环播放跳跃(0.8x)，移出直接恢复；同步检测气泡右上角关闭按钮悬停
-        if !self.is_dragging && self.config.visible {
-            let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt).is_ok() } {
-                let pet_off_x = (self.surface.width.saturating_sub(self.sheet.frame_width) / 2) as i32;
-                let left = self.win_x + pet_off_x + 10;
-                let right = self.win_x + pet_off_x + self.sheet.frame_width as i32 - 10;
-                let top = self.win_y + BUBBLE_SLOT as i32 + 10;
-                let bottom = self.win_y + (self.sheet.frame_height + BUBBLE_SLOT) as i32 - 6;
-                let inside = pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
-                if inside != self.is_hovering {
-                    self.is_hovering = inside;
-                    self.fsm.set_hovering(inside, now);
-                }
-                self.is_hovering_close = self.point_in_close_btn(pt);
-            }
-        } else {
-            self.is_hovering_close = false;
-        }
-
         let (state, row, col) = self.fsm.tick(now, self.sheet.grid_rows);
         self.sync_status(state);
+        self.schedule_next_timer(hwnd, now);
 
         if !self.config.visible {
             self.bubble_card_rect = None;
@@ -887,23 +1122,43 @@ impl WindowApp {
             return;
         }
         let bubble = if self.config.show_bubble {
-            self.fsm
-                .bubble_info()
-                .map(|(t, s)| (t.to_string(), s.to_string()))
+            self.fsm.bubble_info()
         } else {
             None
         };
-        let place_above = should_place_bubble_above(self.win_y, self.sheet.frame_height);
-        let key_text = match &bubble {
-            Some((t, s)) => format!("{t}|{s}|{state:?}|{place_above}|{}", self.is_hovering_close),
-            None => String::new(),
-        };
-        if !force && self.last_rendered.as_ref() == Some(&(row, col, key_text.clone())) {
-            return;
+        let place_above = self
+            .work_area_bottom
+            .map(|bottom| self.win_y + BUBBLE_SLOT as i32 + self.sheet.frame_height as i32 + BUBBLE_SLOT as i32 > bottom)
+            .unwrap_or(false);
+        if !force {
+            if let Some(ref prev) = self.last_rendered {
+                if prev.matches(
+                    row,
+                    col,
+                    bubble,
+                    state,
+                    place_above,
+                    self.is_hovering_close,
+                    self.is_light_theme,
+                ) {
+                    return;
+                }
+            }
         }
-        self.last_rendered = Some((row, col, key_text));
+        let bubble_owned = bubble.map(|(t, s)| (t.to_string(), s.to_string()));
+        self.last_rendered = Some(RenderKey {
+            row,
+            col,
+            has_bubble: bubble_owned.is_some(),
+            title: bubble_owned.as_ref().map(|(t, _)| t.clone()).unwrap_or_default(),
+            status: bubble_owned.as_ref().map(|(_, s)| s.clone()).unwrap_or_default(),
+            state,
+            place_above,
+            hover_close: self.is_hovering_close,
+            is_light: self.is_light_theme,
+        });
         let frame = self.sheet.frame_bgra(row, col);
-        let bubble_ref = bubble.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
+        let bubble_ref = bubble_owned.as_ref().map(|(t, s)| (t.as_str(), s.as_str()));
         if let Some((card_r, close_r)) = self.surface.blit_frame_with_bubble(
             hwnd,
             self.win_x,
@@ -915,6 +1170,7 @@ impl WindowApp {
             state,
             place_above,
             self.is_hovering_close,
+            self.is_light_theme,
         ) {
             self.bubble_card_rect = Some(card_r);
             self.bubble_close_rect = Some(close_r);
@@ -1069,8 +1325,11 @@ impl WindowApp {
                 self.config.visible = false;
                 save_config(&self.config);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                self.render_if_needed(hwnd, false);
             } else if cmd == CMD_RESCAN {
                 self.pets = discover_pets();
+                self.pets_dirty = true;
+                self.render_if_needed(hwnd, false);
             } else if cmd == CMD_TOGGLE_TOPMOST {
                 self.config.always_on_top = !self.config.always_on_top;
                 save_config(&self.config);
@@ -1111,6 +1370,7 @@ pub fn run_pet_window(
     event_rx: Receiver<RuntimeEvent>,
     cmd_rx: Receiver<UiCommand>,
     shared_status: Arc<Mutex<SharedStatus>>,
+    ui_hwnd: Arc<AtomicIsize>,
 ) -> Result<(), String> {
     let pets = discover_pets();
     if pets.is_empty() {
@@ -1163,8 +1423,15 @@ pub fn run_pet_window(
         last_drag_dir: DragDir::Right,
         is_hovering: false,
         is_hovering_close: false,
+        tracking_mouse: false,
         bubble_card_rect: None,
         bubble_close_rect: None,
+        is_light_theme: is_windows_light_theme(),
+        work_area_bottom: query_work_area_bottom(),
+        pets_dirty: true,
+        last_status_key: None,
+        timer_active: false,
+        ui_hwnd: Arc::clone(&ui_hwnd),
     });
 
     unsafe {
@@ -1213,9 +1480,9 @@ pub fn run_pet_window(
 
         let app_ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+        ui_hwnd.store(hwnd.0 as isize, Ordering::Release);
 
         (*app_ptr).render_if_needed(hwnd, true);
-        SetTimer(hwnd, TIMER_ID, FRAME_TICK_MS, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1223,14 +1490,15 @@ pub fn run_pet_window(
             DispatchMessageW(&msg);
         }
 
+        ui_hwnd.store(0, Ordering::Release);
         let _ = Box::from_raw(app_ptr);
     }
 
     Ok(())
 }
 
-/// 默认气泡显示在桌宠下方；仅当下方空间不足（靠近屏幕底部）时自动翻到头顶
-fn should_place_bubble_above(win_y: i32, pet_h: u32) -> bool {
+/// 查询主屏工作区底边 Y 坐标（启动与显示变化时缓存，避免每帧调用 SystemParametersInfoW）
+fn query_work_area_bottom() -> Option<i32> {
     let mut work = RECT::default();
     let ok = unsafe {
         SystemParametersInfoW(
@@ -1241,11 +1509,7 @@ fn should_place_bubble_above(win_y: i32, pet_h: u32) -> bool {
         )
         .is_ok()
     };
-    if !ok {
-        return false;
-    }
-    let pet_bottom = win_y + BUBBLE_SLOT as i32 + pet_h as i32;
-    pet_bottom + BUBBLE_SLOT as i32 > work.bottom
+    ok.then_some(work.bottom)
 }
 
 fn compute_preset_position(center: bool, width: i32, height: i32) -> (i32, i32) {
@@ -1496,6 +1760,20 @@ unsafe extern "system" fn wnd_proc(
             app.render_if_needed(hwnd, false);
             LRESULT(0)
         }
+        WM_APP_WAKE => {
+            app.render_if_needed(hwnd, false);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+            let next_light = is_windows_light_theme();
+            let next_bottom = query_work_area_bottom();
+            if next_light != app.is_light_theme || next_bottom != app.work_area_bottom {
+                app.is_light_theme = next_light;
+                app.work_area_bottom = next_bottom;
+                app.render_if_needed(hwnd, true);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -1526,6 +1804,18 @@ unsafe extern "system" fn wnd_proc(
             let now = app.now_ms();
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
+
+            if !app.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    app.tracking_mouse = true;
+                }
+            }
 
             if app.pointer_down {
                 let dx = pt.x - app.drag_start_cursor.x;
@@ -1563,10 +1853,23 @@ unsafe extern "system" fn wnd_proc(
                     );
                     app.render_if_needed(hwnd, true);
                 }
+            } else if app.update_hover_from_point(pt, now) {
+                app.render_if_needed(hwnd, false);
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            app.tracking_mouse = false;
+            let now = app.now_ms();
+            let changed = app.is_hovering || app.is_hovering_close;
+            if app.is_hovering {
+                app.is_hovering = false;
+                app.fsm.set_hovering(false, now);
+            }
+            app.is_hovering_close = false;
+            if changed {
+                app.render_if_needed(hwnd, false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -1625,6 +1928,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            app.ui_hwnd.store(0, Ordering::Release);
             let _ = KillTimer(hwnd, TIMER_ID);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             PostQuitMessage(0);

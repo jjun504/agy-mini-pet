@@ -12,13 +12,14 @@ use serde_json::{json, Value};
 use sidecar::{start_sidecar_http, PetItemView, SharedStatus, UiCommand};
 use state::{PetStateId, RuntimeEvent};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, UdpSocket};
+use std::sync::atomic::AtomicIsize;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -29,6 +30,19 @@ use windows::Win32::System::Threading::{
 };
 
 const UDP_ADDR: &str = "127.0.0.1:47891";
+/// 运行态/活跃子任务态轮询间隔：仅用于兜底检测手动取消与子任务结束
+const POLL_ACTIVE_INTERVAL: Duration = Duration::from_secs(4);
+/// 查询子会话列表的最小冷却间隔
+const SUBAGENT_RPC_COOLDOWN: Duration = Duration::from_secs(12);
+
+struct LsPollState {
+    addr: Option<String>,
+    csrf: Option<String>,
+    conv_id: Option<String>,
+    last_stop_at: Instant,
+    active_hint: bool,
+    wake_gen: u64,
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -62,12 +76,19 @@ fn main() {
     }));
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
+    let ui_hwnd = Arc::new(AtomicIsize::new(0));
 
     if is_sidecar {
         if let Ok(port_str) = std::env::var("ANTIGRAVITY_SIDECAR_WEB_PORT") {
             if let Ok(port) = port_str.parse::<u16>() {
                 let token = std::env::var("ANTIGRAVITY_SIDECAR_UI_TOKEN").ok();
-                start_sidecar_http(port, token, Arc::clone(&shared_status), cmd_tx);
+                start_sidecar_http(
+                    port,
+                    token,
+                    Arc::clone(&shared_status),
+                    cmd_tx,
+                    Arc::clone(&ui_hwnd),
+                );
             }
         }
     }
@@ -78,53 +99,98 @@ fn main() {
     }
 
     let (event_tx, event_rx) = mpsc::channel::<RuntimeEvent>();
-    let ls_state = Arc::new(Mutex::new((
-        std::env::var("ANTIGRAVITY_LS_ADDRESS")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
-        std::env::var("ANTIGRAVITY_CSRF_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
-        Option::<String>::None, // active conversation_id
-        Instant::now(),         // last_stop_at
-    )));
+    let ls_sync = Arc::new((
+        Mutex::new(LsPollState {
+            addr: std::env::var("ANTIGRAVITY_LS_ADDRESS")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            csrf: std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            conv_id: None,
+            last_stop_at: Instant::now(),
+            active_hint: false,
+            wake_gen: 0,
+        }),
+        Condvar::new(),
+    ));
 
-    // 后台轮询 ConversationService：及时感知新对话开始（清除旧的"已完成"）以及中断/取消
+    // 后台事件唤醒 + 动态降频轮询 ConversationService：
+    // 空闲态 30s 极低频兜底（0 磁盘读、0 子任务列表查询），收到 Hook UDP 时瞬间唤醒
     {
-        let ls_state = Arc::clone(&ls_state);
+        let ls_sync = Arc::clone(&ls_sync);
         let event_tx = event_tx.clone();
+        let ui_hwnd = Arc::clone(&ui_hwnd);
         thread::spawn(move || {
             let mut last_run_state = String::new();
             let mut last_subagent_active = false;
             let mut saw_cancelling = false;
+            let mut last_subagent_rpc = Instant::now() - SUBAGENT_RPC_COOLDOWN;
+            let mut transcript_cache = TranscriptTailCache::default();
+            let mut seen_wake_gen = 0u64;
+
             loop {
-                let (addr, csrf, conv_id, _) = ls_state
-                    .lock()
-                    .map(|g| (g.0.clone(), g.1.clone(), g.2.clone(), g.3))
-                    .unwrap_or((None, None, None, Instant::now()));
+                let (addr, csrf, conv_id, active_hint) = {
+                    let (lock, _) = &*ls_sync;
+                    match lock.lock() {
+                        Ok(g) => {
+                            seen_wake_gen = g.wake_gen;
+                            (
+                                g.addr.clone(),
+                                g.csrf.clone(),
+                                g.conv_id.clone(),
+                                g.active_hint,
+                            )
+                        }
+                        Err(_) => (None, None, None, false),
+                    }
+                };
+
+                let mut is_active = active_hint || last_subagent_active;
 
                 if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
                     if let Some((resolved_id, name, run_state)) =
                         fetch_session_info(addr, csrf, conv_id.as_deref())
                     {
-                        let tail_now = inspect_transcript_tail(&resolved_id);
-                        let active_sub = tail_now.has_active_subagent
-                            || has_running_subagent(addr, csrf, &resolved_id);
-                        if active_sub != last_subagent_active {
-                            last_subagent_active = active_sub;
-                            let _ = event_tx.send(RuntimeEvent {
-                                kind: "subagent.status".to_string(),
-                                tool: None,
-                                tool_input: None,
-                                conversation_id: Some(resolved_id.clone()),
-                                session_name: Some(name.clone()),
-                                ls_address: None,
-                                csrf_token: None,
-                                prompt: None,
-                                has_active_subagent: Some(active_sub),
-                                is_daemon: None,
-                                background_task: None,
-                            });
+                        let running_now = matches!(
+                            run_state.as_str(),
+                            "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                        );
+                        let just_transitioned_idle = run_state == "RUN_STATE_IDLE"
+                            && matches!(
+                                last_run_state.as_str(),
+                                "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                            );
+
+                        // 仅在运行态、刚切回空闲或已有活跃子任务时才检查 transcript 与 subagent
+                        let mut active_sub = last_subagent_active;
+                        if running_now || just_transitioned_idle || last_subagent_active {
+                            let tail_now = transcript_cache.inspect(&resolved_id);
+                            active_sub = tail_now.has_active_subagent;
+                            if !active_sub
+                                && last_subagent_active
+                                && last_subagent_rpc.elapsed() >= SUBAGENT_RPC_COOLDOWN
+                            {
+                                last_subagent_rpc = Instant::now();
+                                active_sub = has_running_subagent(addr, csrf, &resolved_id);
+                            }
+                            if active_sub != last_subagent_active {
+                                last_subagent_active = active_sub;
+                                let _ = event_tx.send(RuntimeEvent {
+                                    kind: "subagent.status".to_string(),
+                                    tool: None,
+                                    tool_input: None,
+                                    conversation_id: Some(resolved_id.clone()),
+                                    session_name: Some(name.clone()),
+                                    ls_address: None,
+                                    csrf_token: None,
+                                    prompt: None,
+                                    has_active_subagent: Some(active_sub),
+                                    is_daemon: None,
+                                    background_task: None,
+                                });
+                                win32_ui::wake_ui_window(&ui_hwnd);
+                            }
                         }
 
                         if run_state == "RUN_STATE_RUNNING" && last_run_state != "RUN_STATE_RUNNING" {
@@ -142,6 +208,7 @@ fn main() {
                                 is_daemon: None,
                                 background_task: None,
                             });
+                            win32_ui::wake_ui_window(&ui_hwnd);
                         } else if run_state == "RUN_STATE_CANCELLING"
                             && last_run_state != "RUN_STATE_CANCELLING"
                         {
@@ -159,15 +226,10 @@ fn main() {
                                 is_daemon: None,
                                 background_task: None,
                             });
-                        } else if run_state == "RUN_STATE_IDLE"
-                            && matches!(
-                                last_run_state.as_str(),
-                                "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
-                            )
-                        {
-                            // 读取 transcript.jsonl 尾部，精确区分：手动中断(CANCELED) / 非 Daemon 后台脚本 / 正常完成
+                            win32_ui::wake_ui_window(&ui_hwnd);
+                        } else if just_transitioned_idle {
                             thread::sleep(Duration::from_millis(180));
-                            let tail = inspect_transcript_tail(&resolved_id);
+                            let tail = transcript_cache.inspect(&resolved_id);
                             if saw_cancelling
                                 || last_run_state == "RUN_STATE_CANCELLING"
                                 || tail.turn_canceled
@@ -186,10 +248,12 @@ fn main() {
                                     is_daemon: None,
                                     background_task: None,
                                 });
+                                win32_ui::wake_ui_window(&ui_hwnd);
                             } else {
-                                let stop_recent = ls_state
+                                let stop_recent = ls_sync
+                                    .0
                                     .lock()
-                                    .map(|g| g.3.elapsed() < Duration::from_secs(2))
+                                    .map(|g| g.last_stop_at.elapsed() < Duration::from_secs(2))
                                     .unwrap_or(false);
                                 if !stop_recent {
                                     let _ = event_tx.send(RuntimeEvent {
@@ -201,7 +265,9 @@ fn main() {
                                         ls_address: None,
                                         csrf_token: None,
                                         prompt: None,
-                                        has_active_subagent: Some(active_sub || tail.has_active_subagent),
+                                        has_active_subagent: Some(
+                                            active_sub || tail.has_active_subagent,
+                                        ),
                                         is_daemon: Some(false),
                                         background_task: if tail.has_active_non_daemon_bg {
                                             Some(true)
@@ -209,6 +275,7 @@ fn main() {
                                             None
                                         },
                                     });
+                                    win32_ui::wake_ui_window(&ui_hwnd);
                                 }
                             }
                         } else if last_run_state.is_empty() {
@@ -225,98 +292,166 @@ fn main() {
                                 is_daemon: None,
                                 background_task: None,
                             });
+                            win32_ui::wake_ui_window(&ui_hwnd);
                         }
+
+                        if !running_now && !active_sub {
+                            if let Ok(mut g) = ls_sync.0.lock() {
+                                if g.wake_gen == seen_wake_gen {
+                                    g.active_hint = false;
+                                }
+                            }
+                        }
+                        is_active = running_now || active_sub;
                         last_run_state = run_state;
                     }
                 }
-                thread::sleep(Duration::from_millis(350));
+
+                let (lock, cv) = &*ls_sync;
+                if let Ok(guard) = lock.lock() {
+                    if guard.wake_gen == seen_wake_gen {
+                        if is_active {
+                            drop(cv.wait_timeout(guard, POLL_ACTIVE_INTERVAL));
+                        } else {
+                            // 空闲态彻底休眠：0 RPC、0 读盘、0 唤醒，等待 Hook UDP 事件唤醒
+                            drop(cv.wait(guard));
+                        }
+                    }
+                }
             }
         });
     }
 
-    thread::spawn(move || {
-        let mut name_cache: HashMap<String, (String, Instant)> = HashMap::new();
+    {
+        let ui_hwnd = Arc::clone(&ui_hwnd);
+        thread::spawn(move || {
+            let mut name_cache: HashMap<String, (String, Instant)> = HashMap::new();
+            let mut transcript_cache = TranscriptTailCache::default();
 
-        let Ok(sock) = UdpSocket::bind(UDP_ADDR) else {
-            return;
-        };
-        let mut buf = [0u8; 8192];
-        loop {
-            if let Ok((len, _)) = sock.recv_from(&mut buf) {
-                if let Ok(mut event) = serde_json::from_slice::<RuntimeEvent>(&buf[..len]) {
-                    let kind_lower = event.kind.trim().to_ascii_lowercase();
-                    if let Ok(mut g) = ls_state.lock() {
-                        if let Some(addr) = event.ls_address.clone().filter(|s| !s.trim().is_empty()) {
-                            g.0 = Some(addr);
-                        }
-                        if let Some(csrf) = event.csrf_token.clone().filter(|s| !s.trim().is_empty()) {
-                            g.1 = Some(csrf);
-                        }
-                        if let Some(cid) = event.conversation_id.clone().filter(|s| !s.trim().is_empty()) {
-                            g.2 = Some(cid);
-                        }
-                        if matches!(kind_lower.as_str(), "session.stop" | "session.end" | "stop") {
-                            g.3 = Instant::now();
-                        }
-                    }
-                    if event.session_name.is_none() {
-                        let (addr, csrf) = ls_state
-                            .lock()
-                            .map(|g| (g.0.clone(), g.1.clone()))
-                            .unwrap_or((None, None));
-                        if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
-                            let cache_key = event
+            let Ok(sock) = UdpSocket::bind(UDP_ADDR) else {
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            loop {
+                if let Ok((len, _)) = sock.recv_from(&mut buf) {
+                    if let Ok(mut event) = serde_json::from_slice::<RuntimeEvent>(&buf[..len]) {
+                        let kind_lower = event.kind.trim().to_ascii_lowercase();
+                        let (lock, cv) = &*ls_sync;
+                        let mut should_wake_poll = false;
+                        if let Ok(mut g) = lock.lock() {
+                            if let Some(addr) =
+                                event.ls_address.clone().filter(|s| !s.trim().is_empty())
+                            {
+                                g.addr = Some(addr);
+                            }
+                            if let Some(csrf) =
+                                event.csrf_token.clone().filter(|s| !s.trim().is_empty())
+                            {
+                                g.csrf = Some(csrf);
+                            }
+                            if let Some(cid) = event
                                 .conversation_id
                                 .clone()
-                                .unwrap_or_else(|| "_latest_".to_string());
-                            let cached = name_cache
-                                .get(&cache_key)
-                                .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(15))
-                                .map(|(n, _)| n.clone());
-                            let resolved = cached.or_else(|| {
-                                let fetched = fetch_session_info(
-                                    addr,
-                                    csrf,
-                                    event.conversation_id.as_deref(),
-                                )
-                                .map(|(_, n, _)| n);
-                                if let Some(ref name) = fetched {
-                                    name_cache.insert(cache_key, (name.clone(), Instant::now()));
-                                }
-                                fetched
-                            });
-                            if resolved.is_some() {
-                                event.session_name = resolved;
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                g.conv_id = Some(cid);
+                            }
+                            if matches!(
+                                kind_lower.as_str(),
+                                "session.stop" | "session.end" | "stop"
+                            ) {
+                                g.last_stop_at = Instant::now();
+                                g.active_hint = false;
+                            } else if matches!(
+                                kind_lower.as_str(),
+                                "session.start"
+                                    | "user.prompt"
+                                    | "userpromptsubmit"
+                                    | "postinvocation"
+                                    | "tool.before"
+                                    | "pretooluse"
+                                    | "tool.after"
+                                    | "posttooluse"
+                            ) {
+                                g.active_hint = true;
+                                g.wake_gen = g.wake_gen.wrapping_add(1);
+                                should_wake_poll = true;
                             }
                         }
-                    }
-                    if matches!(kind_lower.as_str(), "session.stop" | "session.end" | "stop") {
-                        let cid = event
-                            .conversation_id
-                            .clone()
-                            .or_else(|| ls_state.lock().ok().and_then(|g| g.2.clone()));
-                        if let Some(ref cid) = cid {
-                            let tail = inspect_transcript_tail(cid);
-                            if tail.turn_canceled {
-                                event.kind = "session.interrupted".to_string();
-                            } else {
-                                if tail.has_active_subagent {
-                                    event.has_active_subagent = Some(true);
-                                }
-                                if tail.has_active_non_daemon_bg {
-                                    event.background_task = Some(true);
-                                    event.is_daemon = Some(false);
+                        if should_wake_poll {
+                            cv.notify_one();
+                        }
+
+                        if event.session_name.is_none() {
+                            let (addr, csrf) = ls_sync
+                                .0
+                                .lock()
+                                .map(|g| (g.addr.clone(), g.csrf.clone()))
+                                .unwrap_or((None, None));
+                            if let (Some(addr), Some(csrf)) = (addr.as_deref(), csrf.as_deref()) {
+                                let cache_key = event
+                                    .conversation_id
+                                    .clone()
+                                    .unwrap_or_else(|| "_latest_".to_string());
+                                let cached = name_cache
+                                    .get(&cache_key)
+                                    .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(60))
+                                    .map(|(n, _)| n.clone());
+                                let resolved = cached.or_else(|| {
+                                    let fetched = fetch_session_info(
+                                        addr,
+                                        csrf,
+                                        event.conversation_id.as_deref(),
+                                    )
+                                    .map(|(_, n, _)| n);
+                                    if let Some(ref name) = fetched {
+                                        name_cache
+                                            .insert(cache_key, (name.clone(), Instant::now()));
+                                    }
+                                    fetched
+                                });
+                                if resolved.is_some() {
+                                    event.session_name = resolved;
                                 }
                             }
                         }
+                        if matches!(
+                            kind_lower.as_str(),
+                            "session.stop" | "session.end" | "stop"
+                        ) {
+                            let cid = event
+                                .conversation_id
+                                .clone()
+                                .or_else(|| ls_sync.0.lock().ok().and_then(|g| g.conv_id.clone()));
+                            if let Some(ref cid) = cid {
+                                let tail = transcript_cache.inspect(cid);
+                                if tail.turn_canceled {
+                                    event.kind = "session.interrupted".to_string();
+                                } else {
+                                    if tail.has_active_subagent {
+                                        event.has_active_subagent = Some(true);
+                                        if let Ok(mut g) = ls_sync.0.lock() {
+                                            g.active_hint = true;
+                                            g.wake_gen = g.wake_gen.wrapping_add(1);
+                                        }
+                                        ls_sync.1.notify_one();
+                                    }
+                                    if tail.has_active_non_daemon_bg {
+                                        event.background_task = Some(true);
+                                        event.is_daemon = Some(false);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = event_tx.send(event);
+                        win32_ui::wake_ui_window(&ui_hwnd);
                     }
-                    let _ = event_tx.send(event);
                 }
             }
-        }
-    });
+        });
+    }
 
-    if let Err(err) = win32_ui::run_pet_window(cfg, event_rx, cmd_rx, shared_status) {
+    if let Err(err) = win32_ui::run_pet_window(cfg, event_rx, cmd_rx, shared_status, ui_hwnd) {
         eprintln!("agy-mini-pet 启动失败: {err}");
         std::process::exit(1);
     }
@@ -376,30 +511,58 @@ unsafe fn terminate_other_pet_instances() {
     let _ = CloseHandle(snap);
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct TranscriptTailInfo {
     turn_canceled: bool,
     has_active_non_daemon_bg: bool,
     has_active_subagent: bool,
 }
 
-/// 读取当前会话 transcript.jsonl 尾部（最后 48KB），精确判断本轮是否被 CANCELED、是否有未结束的非 Daemon 后台任务及 Subagent
-fn inspect_transcript_tail(conv_id: &str) -> TranscriptTailInfo {
-    if conv_id.trim().is_empty() {
-        return TranscriptTailInfo::default();
+/// 基于文件 (len, modified) 缓存 transcript 尾部解析结果，避免文件未变时重复读盘
+#[derive(Default)]
+struct TranscriptTailCache {
+    conv_id: String,
+    len: u64,
+    modified: Option<SystemTime>,
+    info: TranscriptTailInfo,
+}
+
+impl TranscriptTailCache {
+    fn inspect(&mut self, conv_id: &str) -> TranscriptTailInfo {
+        if conv_id.trim().is_empty() {
+            return TranscriptTailInfo::default();
+        }
+        let path = home_dir()
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let Ok(meta) = fs::metadata(&path) else {
+            return TranscriptTailInfo::default();
+        };
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if self.conv_id == conv_id && self.len == len && self.modified == modified {
+            return self.info.clone();
+        }
+        let info = inspect_transcript_tail_from_path(&path, len);
+        self.conv_id.clear();
+        self.conv_id.push_str(conv_id);
+        self.len = len;
+        self.modified = modified;
+        self.info = info.clone();
+        info
     }
-    let path = home_dir()
-        .join(".gemini")
-        .join("antigravity")
-        .join("brain")
-        .join(conv_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
+}
+
+/// 读取当前会话 transcript.jsonl 尾部（最后 48KB），精确判断本轮是否被 CANCELED、是否有未结束的非 Daemon 后台任务及 Subagent
+fn inspect_transcript_tail_from_path(path: &std::path::Path, len: u64) -> TranscriptTailInfo {
     let Ok(mut file) = File::open(path) else {
         return TranscriptTailInfo::default();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let read_start = len.saturating_sub(48 * 1024);
     if file.seek(SeekFrom::Start(read_start)).is_err() {
         return TranscriptTailInfo::default();
