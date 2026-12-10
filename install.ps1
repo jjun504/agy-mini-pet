@@ -54,7 +54,7 @@ $pluginJson = @'
   "name": "agy-mini-pet",
   "displayName": "Antigravity Mini Pet",
   "version": "0.1.0",
-  "description": "轻量级 Antigravity 桌面宠物插件，兼容 Codex 宠物包（pet.json + spritesheet.webp）并实时响应会话状态。",
+  "description": "\u8f7b\u91cf\u7ea7 Antigravity \u684c\u9762\u5ba0\u7269\u63d2\u4ef6\uff0c\u517c\u5bb9 Codex \u5ba0\u7269\u5305\uff08pet.json + spritesheet.webp\uff09\u5e76\u5b9e\u65f6\u54cd\u5e94\u4f1a\u8bdd\u72b6\u6001\u3002",
   "logo": "assets/logo.jpg",
   "homepage": "https://github.com/jjun504/agy-mini-pet",
   "repository": "https://github.com/jjun504/agy-mini-pet",
@@ -134,7 +134,7 @@ $sidecarJson = @"
   "args": [
     "sidecar"
   ],
-  "description": "Antigravity Mini Pet 桌面宠物配置侧栏与实时控制中心",
+  "description": "Antigravity Mini Pet \u684c\u9762\u5ba0\u7269\u914d\u7f6e\u4fa7\u680f\u4e0e\u5b9e\u65f6\u63a7\u5236\u4e2d\u5fc3",
   "display_name": "Antigravity Mini Pet",
   "has_web_ui": true,
   "restart_policy": "always",
